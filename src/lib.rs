@@ -1,0 +1,76 @@
+//! A single-session, append-only key-value store.
+
+mod record;
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Seek, SeekFrom};
+use std::path::Path;
+
+use record::{Record, StoredRecord};
+
+/// Stores byte keys and values in a log with an in-memory offset index.
+pub struct Store {
+    file: File,
+    index: HashMap<Vec<u8>, u64>,
+    end: u64,
+}
+
+impl Store {
+    /// Creates a fresh log. Returns an error if the path already exists.
+    pub fn create(path: impl AsRef<Path>) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        Ok(Self {
+            file,
+            index: HashMap::new(),
+            end: 0,
+        })
+    }
+
+    /// Appends a value and makes it visible to subsequent reads.
+    pub fn put(&mut self, key: &[u8], value: &[u8]) -> io::Result<()> {
+        let offset = self.append(Record::Put { key, value })?;
+        self.index.insert(key.to_vec(), offset);
+        Ok(())
+    }
+
+    /// Reads the current value from its offset in the log.
+    pub fn get(&mut self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        let Some(&offset) = self.index.get(key) else {
+            return Ok(None);
+        };
+        let record = StoredRecord::read_at(&mut self.file, offset)?;
+        if record.key == key && record.value.is_some() {
+            Ok(record.value)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "index points to the wrong record",
+            ))
+        }
+    }
+
+    /// Appends a deletion marker and removes the key from the index.
+    pub fn delete(&mut self, key: &[u8]) -> io::Result<()> {
+        self.append(Record::Delete { key })?;
+        self.index.remove(key);
+        Ok(())
+    }
+
+    fn append(&mut self, record: Record<'_>) -> io::Result<u64> {
+        let offset = self.end;
+        // A failed write may leave trailing bytes after the last complete record.
+        self.file.set_len(offset)?;
+        self.file.seek(SeekFrom::Start(offset))?;
+        record.write_to(&mut self.file)?;
+        self.end = self.file.stream_position()?;
+        Ok(offset)
+    }
+}
+
+#[cfg(test)]
+mod tests;
