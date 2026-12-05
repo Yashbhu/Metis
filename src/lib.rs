@@ -19,12 +19,19 @@ pub struct Store {
 impl Store {
     /// Creates a fresh log. Returns an error if the path already exists.
     pub fn create(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(path)?;
         file.try_lock().map_err(io::Error::from)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+            File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
+        }
         Ok(Self {
             file,
             index: HashMap::new(),
@@ -44,6 +51,7 @@ impl Store {
                 Ok(record) => record,
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                     file.set_len(end)?;
+                    file.sync_all()?;
                     break;
                 }
                 Err(error) => return Err(error),
@@ -94,7 +102,9 @@ impl Store {
         self.file.set_len(offset)?;
         self.file.seek(SeekFrom::Start(offset))?;
         record.write_to(&mut self.file)?;
-        self.end = self.file.stream_position()?;
+        let end = self.file.stream_position()?;
+        self.file.sync_all()?;
+        self.end = end;
         Ok(offset)
     }
 }
