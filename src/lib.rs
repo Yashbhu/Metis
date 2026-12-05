@@ -174,6 +174,44 @@ impl Store {
         Ok(())
     }
 
+    /// Merges all active sorted files into one. Unflushed writes stay in memory and the WAL.
+    pub fn compact(&mut self) -> io::Result<()> {
+        if self.tables.len() < 2 {
+            return Ok(());
+        }
+        let (id, table) = self.build_compaction()?;
+        self.publish(Manifest {
+            checkpoint: self.checkpoint,
+            tables: vec![(id, table.len())],
+        })?;
+        let old_tables = std::mem::replace(&mut self.tables, vec![(id, table)]);
+        for (old_id, old_table) in old_tables {
+            drop(old_table);
+            // Cleanup can be retried independently. Recovery only opens manifest entries.
+            let _ = fs::remove_file(table_path(&self.path, old_id));
+        }
+        Ok(())
+    }
+
+    fn build_compaction(&mut self) -> io::Result<(u64, Table)> {
+        let (id, mut output) = self.create_table()?;
+        let sources = self
+            .tables
+            .iter_mut()
+            .rev()
+            .map(|(_, table)| Box::new(table.iter_from(b"")) as merge::Source<'_>)
+            .collect();
+        merge::visit(sources, None, |key, value| {
+            // All older tables participate, so a deleted key cannot reappear.
+            if let Some(value) = value {
+                output.append(&key, Some(&value))?;
+            }
+            Ok(())
+        })?;
+        output.sync()?;
+        Ok((id, output))
+    }
+
     fn create_table(&self) -> io::Result<(u64, Table)> {
         let mut id = self.tables.last().map_or(0, |(id, _)| *id);
         loop {

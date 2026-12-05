@@ -236,3 +236,37 @@ fn interrupted_flush_leaves_the_manifest_and_wal_authoritative() {
     assert_eq!(store.get(b"a").unwrap(), None);
     assert_eq!(store.get(b"b").unwrap().as_deref(), Some(&b"wal"[..]));
 }
+
+#[test]
+fn compaction_preserves_reads_and_eliminates_obsolete_tables() {
+    let log = TestLog::new("compact");
+    let mut store = Store::create(&log.0).unwrap();
+    for key in [b"a", b"b", b"c", b"d"] {
+        store.put(key, b"first").unwrap();
+    }
+    store.flush().unwrap();
+    store.delete(b"a").unwrap();
+    store.put(b"b", b"second").unwrap();
+    store.flush().unwrap();
+    store.delete(b"c").unwrap();
+    store.put(b"d", b"memory").unwrap();
+    let expected = store.scan(b"", b"z").unwrap();
+    let old_paths: Vec<_> = store
+        .tables
+        .iter()
+        .map(|(id, _)| super::table_path(&store.path, *id))
+        .collect();
+
+    store.compact().unwrap();
+    assert_eq!(store.tables.len(), 1);
+    assert!(old_paths.iter().all(|path| !path.exists()));
+    assert!(store.tables[0].1.get(b"a").unwrap().is_none());
+    assert_eq!(store.scan(b"", b"z").unwrap(), expected);
+    drop(store);
+
+    let mut store = Store::open(&log.0).unwrap();
+    assert_eq!(store.tables.len(), 1);
+    assert_eq!(store.scan(b"", b"z").unwrap(), expected);
+    assert_eq!(store.get(b"a").unwrap(), None);
+    assert_eq!(store.get(b"c").unwrap(), None);
+}

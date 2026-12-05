@@ -65,11 +65,15 @@ fn run(mut store: Store) -> io::Result<()> {
                     )?;
                 }
             }
+            (Some("compact"), None, None, None) => {
+                store.compact()?;
+                writeln!(output, "OK")?;
+            }
             (Some("quit"), None, None, None) => break,
             (None, _, _, _) => continue,
             _ => {
                 eprintln!(
-                    "Commands: put <key> <value>, get <key>, delete <key>, scan <start> <end>, flush, quit"
+                    "Commands: put <key> <value>, get <key>, delete <key>, scan <start> <end>, flush, compact, quit"
                 );
             }
         }
