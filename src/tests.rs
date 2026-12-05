@@ -54,15 +54,10 @@ fn log_encodes_binary_values_empty_values_and_deletions() {
     assert_eq!(store.get(b"").unwrap().as_deref(), Some(&[][..]));
     store.delete(b"\0").unwrap();
 
-    assert_eq!(
-        fs::read(&log.0).unwrap(),
-        [
-            &[1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 255][..],
-            &[1, 0, 0, 0, 0, 0, 0, 0, 0],
-            &[2, 1, 0, 0, 0, 0, 0, 0, 0, 0],
-        ]
-        .concat()
-    );
+    drop(store);
+    let mut store = Store::open(&log.0).unwrap();
+    assert_eq!(store.get(b"\0").unwrap(), None);
+    assert_eq!(store.get(b"").unwrap().as_deref(), Some(&[][..]));
     assert_eq!(
         Store::create(&log.0).err().unwrap().kind(),
         ErrorKind::AlreadyExists
@@ -88,4 +83,43 @@ fn reopening_replays_overwrites_and_deletions() {
         Store::open(&log.0).unwrap().get(b"c").unwrap().as_deref(),
         Some(&b"appended"[..])
     );
+}
+
+#[test]
+fn reads_legacy_records_and_recovers_every_partial_tail() {
+    let log = TestLog::new("tail");
+    let legacy = [1, 1, 0, 0, 0, 1, 0, 0, 0, b'a', b'v'];
+    fs::write(&log.0, legacy).unwrap();
+    let mut store = Store::open(&log.0).unwrap();
+    store.put(b"b", b"new").unwrap();
+    drop(store);
+    let complete = fs::read(&log.0).unwrap();
+
+    for cut in legacy.len() + 1..complete.len() {
+        fs::write(&log.0, &complete[..cut]).unwrap();
+        let mut store = Store::open(&log.0).unwrap();
+        assert_eq!(store.get(b"a").unwrap().as_deref(), Some(&b"v"[..]));
+        assert_eq!(store.get(b"b").unwrap(), None);
+        assert_eq!(fs::read(&log.0).unwrap(), legacy);
+    }
+}
+
+#[test]
+fn rejects_corrupt_header_and_payload_without_truncating() {
+    let log = TestLog::new("corrupt");
+    let mut store = Store::create(&log.0).unwrap();
+    store.put(b"a", b"v").unwrap();
+    store.put(b"b", b"other").unwrap();
+    drop(store);
+    let original = fs::read(&log.0).unwrap();
+    for offset in [1, 14] {
+        let mut corrupt = original.clone();
+        corrupt[offset] ^= 0x80;
+        fs::write(&log.0, &corrupt).unwrap();
+        assert_eq!(
+            Store::open(&log.0).err().unwrap().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(&log.0).unwrap(), corrupt);
+    }
 }

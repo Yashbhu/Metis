@@ -24,6 +24,7 @@ impl Store {
             .write(true)
             .create_new(true)
             .open(path)?;
+        file.try_lock().map_err(io::Error::from)?;
         Ok(Self {
             file,
             index: HashMap::new(),
@@ -34,11 +35,19 @@ impl Store {
     /// Opens an existing log and rebuilds the index.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        file.try_lock().map_err(io::Error::from)?;
         let len = file.metadata()?.len();
         let mut index = HashMap::new();
         let mut end = 0;
         while end < len {
-            let record = StoredRecord::read_at(&mut file, end)?;
+            let record = match StoredRecord::read_at(&mut file, end) {
+                Ok(record) => record,
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    file.set_len(end)?;
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
             if record.value.is_some() {
                 index.insert(record.key, end);
             } else {

@@ -19,6 +19,6 @@ quit
 
 The CLI takes whitespace-separated tokens. The Rust library accepts arbitrary byte keys and values, including empty ones.
 
-Each record contains a one-byte tag, little-endian 32-bit key and value lengths, then the key and value bytes. Tag `1` represents a put and tag `2` represents a deletion with zero value bytes. Reads use the in-memory index to seek to the current record.
+New records use tag 3 for puts and tag 4 for deletions. Each stores a tag and two little-endian 32-bit lengths, a CRC-32 of that header, the key and value bytes, and a CRC-32 of those bytes. Metis can still read the original unchecked tags 1 and 2.
 
-On reopen, Metis replays the log to rebuild its index. Syncing writes before acknowledgement arrives on Day 6.
+On reopen, Metis replays complete records and trims an incomplete final record. A checksum mismatch fails open. Each log supports one open handle at a time.
