@@ -120,7 +120,7 @@ fn verify_checksum(file: &mut File, parts: &[&[u8]]) -> io::Result<()> {
     Ok(())
 }
 
-fn crc32(parts: &[&[u8]]) -> u32 {
+pub(crate) fn crc32(parts: &[&[u8]]) -> u32 {
     let mut crc = u32::MAX;
     for &part in parts {
         for &byte in part {

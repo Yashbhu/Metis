@@ -205,3 +205,34 @@ fn scan_merges_tables_and_memtable_with_half_open_bounds() {
         ErrorKind::InvalidInput
     );
 }
+
+#[test]
+fn interrupted_flush_leaves_the_manifest_and_wal_authoritative() {
+    let log = TestLog::new("flush-recovery");
+    let mut store = Store::create(&log.0).unwrap();
+    store.put(b"a", b"flushed").unwrap();
+    store.flush().unwrap();
+    store.put(b"b", b"wal").unwrap();
+    store.delete(b"a").unwrap();
+
+    let (orphan, mut table) = store.create_table().unwrap();
+    table.append(b"b", Some(b"unpublished")).unwrap();
+    table.sync().unwrap();
+    fs::write(super::sidecar(&store.path, ".manifest.tmp"), b"partial").unwrap();
+    drop(table);
+    drop(store);
+
+    let mut store = Store::open(&log.0).unwrap();
+    assert_eq!(store.tables.len(), 1);
+    assert_eq!(store.memtable.len(), 2);
+    assert_eq!(store.get(b"a").unwrap(), None);
+    assert_eq!(store.get(b"b").unwrap().as_deref(), Some(&b"wal"[..]));
+    store.flush().unwrap();
+    assert!(store.tables.last().unwrap().0 > orphan);
+    drop(store);
+
+    let mut store = Store::open(&log.0).unwrap();
+    assert!(store.memtable.is_empty());
+    assert_eq!(store.get(b"a").unwrap(), None);
+    assert_eq!(store.get(b"b").unwrap().as_deref(), Some(&b"wal"[..]));
+}

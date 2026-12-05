@@ -51,10 +51,26 @@ fn run(mut store: Store) -> io::Result<()> {
                 store.delete(key.as_bytes())?;
                 writeln!(output, "OK")?;
             }
+            (Some("flush"), None, None, None) => {
+                store.flush()?;
+                writeln!(output, "OK")?;
+            }
+            (Some("scan"), Some(start), Some(end), None) => {
+                for (key, value) in store.scan(start.as_bytes(), end.as_bytes())? {
+                    writeln!(
+                        output,
+                        "{}\t{}",
+                        String::from_utf8_lossy(&key),
+                        String::from_utf8_lossy(&value)
+                    )?;
+                }
+            }
             (Some("quit"), None, None, None) => break,
             (None, _, _, _) => continue,
             _ => {
-                eprintln!("Commands: put <key> <value>, get <key>, delete <key>, quit");
+                eprintln!(
+                    "Commands: put <key> <value>, get <key>, delete <key>, scan <start> <end>, flush, quit"
+                );
             }
         }
         output.flush()?;

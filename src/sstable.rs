@@ -28,6 +28,37 @@ impl Table {
         })
     }
 
+    pub(crate) fn open(path: &Path, expected_len: u64) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid sorted table");
+        if len != expected_len {
+            return Err(invalid());
+        }
+        let mut table = Self {
+            file,
+            len,
+            entries: 0,
+            index: Vec::new(),
+        };
+        let mut previous: Option<Vec<u8>> = None;
+        let mut offset = 0;
+        while offset < len {
+            let record = StoredRecord::read_at(&mut table.file, offset)?;
+            if previous.as_ref().is_some_and(|key| *key >= record.key) {
+                return Err(invalid());
+            }
+            table.index_key(&record.key, offset);
+            previous = Some(record.key);
+            offset = table.file.stream_position()?;
+        }
+        Ok(table)
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
     pub(crate) fn append(&mut self, key: &[u8], value: Option<&[u8]>) -> io::Result<()> {
         let record = match value {
             Some(value) => Record::Put { key, value },

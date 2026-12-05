@@ -1,14 +1,16 @@
-//! A single-node, append-only key-value store.
+//! A single-node LSM key-value store.
 
+mod manifest;
 mod merge;
 mod record;
 mod sstable;
 
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Seek, SeekFrom};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use manifest::Manifest;
 use record::{Record, StoredRecord};
 use sstable::Table;
 
@@ -17,6 +19,7 @@ pub struct Store {
     file: File,
     memtable: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     end: u64,
+    checkpoint: u64,
     path: PathBuf,
     tables: Vec<(u64, Table)>,
 }
@@ -32,15 +35,12 @@ impl Store {
             .open(path)?;
         file.try_lock().map_err(io::Error::from)?;
         file.sync_all()?;
-        #[cfg(unix)]
-        {
-            let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
-            File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
-        }
+        sync_parent(path)?;
         Ok(Self {
             file,
             memtable: BTreeMap::new(),
             end: 0,
+            checkpoint: 0,
             path: path.canonicalize()?,
             tables: Vec::new(),
         })
@@ -53,7 +53,19 @@ impl Store {
         file.try_lock().map_err(io::Error::from)?;
         let len = file.metadata()?.len();
         let mut memtable = BTreeMap::new();
-        let mut end = 0;
+        let manifest = Manifest::read(&sidecar(&path, ".manifest"))?;
+        if manifest.checkpoint > len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WAL is shorter than its checkpoint",
+            ));
+        }
+        let mut tables = Vec::new();
+        for (id, length) in manifest.tables {
+            let table = Table::open(&table_path(&path, id), length)?;
+            tables.push((id, table));
+        }
+        let mut end = manifest.checkpoint;
         while end < len {
             let record = match StoredRecord::read_at(&mut file, end) {
                 Ok(record) => record,
@@ -71,8 +83,9 @@ impl Store {
             file,
             memtable,
             end,
+            checkpoint: manifest.checkpoint,
             path,
-            tables: Vec::new(),
+            tables,
         })
     }
 
@@ -137,7 +150,7 @@ impl Store {
 
     /// Flushes the current memtable to an immutable sorted file.
     pub fn flush(&mut self) -> io::Result<()> {
-        if self.memtable.is_empty() {
+        if self.end == self.checkpoint {
             return Ok(());
         }
         let (id, mut table) = self.create_table()?;
@@ -145,7 +158,18 @@ impl Store {
             table.append(key, value.as_deref())?;
         }
         table.sync()?;
+        let tables = self
+            .tables
+            .iter()
+            .map(|(id, table)| (*id, table.len()))
+            .chain(std::iter::once((id, table.len())))
+            .collect();
+        self.publish(Manifest {
+            checkpoint: self.end,
+            tables,
+        })?;
         self.tables.push((id, table));
+        self.checkpoint = self.end;
         self.memtable.clear();
         Ok(())
     }
@@ -156,7 +180,7 @@ impl Store {
             id = id
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("table IDs exhausted"))?;
-            match Table::create(&self.table_path(id)) {
+            match Table::create(&table_path(&self.path, id)) {
                 Ok(table) => return Ok((id, table)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
@@ -164,14 +188,16 @@ impl Store {
         }
     }
 
-    fn table_path(&self, id: u64) -> PathBuf {
-        self.sidecar(&format!(".sst.{id}"))
-    }
-
-    fn sidecar(&self, suffix: &str) -> PathBuf {
-        let mut path = self.path.as_os_str().to_owned();
-        path.push(suffix);
-        path.into()
+    fn publish(&self, manifest: Manifest) -> io::Result<()> {
+        // A durable manifest must never point to a table whose directory entry can disappear.
+        sync_parent(&self.path)?;
+        let temporary = sidecar(&self.path, ".manifest.tmp");
+        let mut file = File::create(&temporary)?;
+        file.write_all(&manifest.encode())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(temporary, sidecar(&self.path, ".manifest"))?;
+        sync_parent(&self.path)
     }
 
     /// Appends a deletion marker and records the tombstone in the memtable.
@@ -192,6 +218,25 @@ impl Store {
         self.end = end;
         Ok(())
     }
+}
+
+fn table_path(path: &Path, id: u64) -> PathBuf {
+    sidecar(path, &format!(".sst.{id}"))
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut result = path.as_os_str().to_owned();
+    result.push(suffix);
+    result.into()
+}
+
+fn sync_parent(_path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = _path.parent().filter(|dir| !dir.as_os_str().is_empty());
+        File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
