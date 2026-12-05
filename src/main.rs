@@ -9,12 +9,21 @@ fn main() -> ExitCode {
     let path = match (args.next(), args.next()) {
         (Some(path), None) => path,
         _ => {
-            eprintln!("Usage: metis <new-log-path>");
+            eprintln!("Usage: metis <log-path>");
             return ExitCode::FAILURE;
         }
     };
 
-    if let Err(error) = Store::create(&path).and_then(run) {
+    if let Err(error) = Store::create(&path)
+        .or_else(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                Store::open(&path)
+            } else {
+                Err(error)
+            }
+        })
+        .and_then(run)
+    {
         eprintln!("metis: {error}");
         return ExitCode::FAILURE;
     }

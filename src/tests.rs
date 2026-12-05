@@ -68,3 +68,24 @@ fn log_encodes_binary_values_empty_values_and_deletions() {
         ErrorKind::AlreadyExists
     );
 }
+
+#[test]
+fn reopening_replays_overwrites_and_deletions() {
+    let log = TestLog::new("replay");
+    let mut store = Store::create(&log.0).unwrap();
+    store.put(b"a", b"old").unwrap();
+    store.put(b"a", b"new").unwrap();
+    store.put(b"b", b"gone").unwrap();
+    store.delete(b"b").unwrap();
+    drop(store);
+
+    let mut store = Store::open(&log.0).unwrap();
+    assert_eq!(store.get(b"a").unwrap().as_deref(), Some(&b"new"[..]));
+    assert_eq!(store.get(b"b").unwrap(), None);
+    store.put(b"c", b"appended").unwrap();
+    drop(store);
+    assert_eq!(
+        Store::open(&log.0).unwrap().get(b"c").unwrap().as_deref(),
+        Some(&b"appended"[..])
+    );
+}

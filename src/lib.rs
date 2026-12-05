@@ -1,4 +1,4 @@
-//! A single-session, append-only key-value store.
+//! A single-node, append-only key-value store.
 
 mod record;
 
@@ -29,6 +29,24 @@ impl Store {
             index: HashMap::new(),
             end: 0,
         })
+    }
+
+    /// Opens an existing log and rebuilds the index.
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        let len = file.metadata()?.len();
+        let mut index = HashMap::new();
+        let mut end = 0;
+        while end < len {
+            let record = StoredRecord::read_at(&mut file, end)?;
+            if record.value.is_some() {
+                index.insert(record.key, end);
+            } else {
+                index.remove(&record.key);
+            }
+            end = file.stream_position()?;
+        }
+        Ok(Self { file, index, end })
     }
 
     /// Appends a value and makes it visible to subsequent reads.
