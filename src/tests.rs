@@ -162,3 +162,18 @@ fn flush_reads_values_and_tombstones_from_sorted_files() {
     store.flush().unwrap();
     assert_eq!(store.get(b"a").unwrap(), None);
 }
+
+#[test]
+fn sparse_index_reads_across_sample_boundaries() {
+    let log = TestLog::new("sparse");
+    let mut store = Store::create(&log.0).unwrap();
+    for key in 1..=40 {
+        store.put(&[key * 2], &[key]).unwrap();
+    }
+    store.flush().unwrap();
+    for key in 1..=40 {
+        assert_eq!(store.get(&[key * 2]).unwrap(), Some(vec![key]));
+        assert_eq!(store.get(&[key * 2 - 1]).unwrap(), None);
+    }
+    assert_eq!(store.get(&[81]).unwrap(), None);
+}
