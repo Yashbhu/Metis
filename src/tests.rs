@@ -270,3 +270,62 @@ fn compaction_preserves_reads_and_eliminates_obsolete_tables() {
     assert_eq!(store.get(b"a").unwrap(), None);
     assert_eq!(store.get(b"c").unwrap(), None);
 }
+
+#[test]
+fn compaction_recovers_on_each_side_of_manifest_publication() {
+    let log = TestLog::new("compact-recovery");
+    let mut store = Store::create(&log.0).unwrap();
+    store.put(b"a", b"old").unwrap();
+    store.put(b"b", b"disk").unwrap();
+    store.flush().unwrap();
+    store.delete(b"a").unwrap();
+    store.flush().unwrap();
+    store.put(b"c", b"wal").unwrap();
+    let expected = store.scan(b"", b"z").unwrap();
+
+    let (id, output) = store.build_compaction().unwrap();
+    let len = output.len();
+    drop(output);
+    drop(store);
+
+    let mut store = Store::open(&log.0).unwrap();
+    assert_eq!(store.tables.len(), 2);
+    assert_eq!(store.scan(b"", b"z").unwrap(), expected);
+
+    // Publish the replacement but leave both old files on disk, as a crash could.
+    store
+        .publish(super::Manifest {
+            checkpoint: store.checkpoint,
+            tables: vec![(id, len)],
+        })
+        .unwrap();
+    drop(store);
+
+    let mut store = Store::open(&log.0).unwrap();
+    assert_eq!(store.tables.len(), 1);
+    assert_eq!(store.tables[0].0, id);
+    assert_eq!(store.scan(b"", b"z").unwrap(), expected);
+    assert_eq!(store.get(b"a").unwrap(), None);
+    assert_eq!(store.get(b"b").unwrap().as_deref(), Some(&b"disk"[..]));
+    assert_eq!(store.get(b"c").unwrap().as_deref(), Some(&b"wal"[..]));
+}
+
+#[test]
+fn rejects_a_table_truncated_at_a_record_boundary() {
+    let log = TestLog::new("table-truncation");
+    let mut store = Store::create(&log.0).unwrap();
+    store.put(b"a", b"one").unwrap();
+    store.flush().unwrap();
+    let path = super::table_path(&store.path, store.tables[0].0);
+    drop(store);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    assert_eq!(
+        Store::open(&log.0).err().unwrap().kind(),
+        ErrorKind::InvalidData
+    );
+}
