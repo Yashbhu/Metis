@@ -177,3 +177,31 @@ fn sparse_index_reads_across_sample_boundaries() {
     }
     assert_eq!(store.get(&[81]).unwrap(), None);
 }
+
+#[test]
+fn scan_merges_tables_and_memtable_with_half_open_bounds() {
+    let log = TestLog::new("scan");
+    let mut store = Store::create(&log.0).unwrap();
+    for key in b"abcdf" {
+        store.put(&[*key], b"old").unwrap();
+    }
+    store.flush().unwrap();
+    store.put(b"b", b"new").unwrap();
+    store.delete(b"c").unwrap();
+    store.flush().unwrap();
+    store.delete(b"d").unwrap();
+    store.put(b"e", b"memory").unwrap();
+
+    assert_eq!(
+        store.scan(b"b", b"f").unwrap(),
+        vec![
+            (b"b".to_vec(), b"new".to_vec()),
+            (b"e".to_vec(), b"memory".to_vec()),
+        ]
+    );
+    assert!(store.scan(b"b", b"b").unwrap().is_empty());
+    assert_eq!(
+        store.scan(b"z", b"a").unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+}

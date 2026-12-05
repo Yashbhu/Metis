@@ -59,15 +59,33 @@ impl Table {
     }
 
     pub(crate) fn get(&mut self, key: &[u8]) -> io::Result<Option<StoredRecord>> {
+        self.iter_from(key)
+            .find(|record| {
+                !record
+                    .as_ref()
+                    .is_ok_and(|record| record.key.as_slice() < key)
+            })
+            .transpose()
+            .map(|record| record.filter(|record| record.key == key))
+    }
+
+    pub(crate) fn iter_from(
+        &mut self,
+        key: &[u8],
+    ) -> impl Iterator<Item = io::Result<StoredRecord>> + use<'_> {
         let mut offset = self.offset_for(key);
-        while offset < self.len {
-            let record = StoredRecord::read_at(&mut self.file, offset)?;
-            match record.key.as_slice().cmp(key) {
-                std::cmp::Ordering::Equal => return Ok(Some(record)),
-                std::cmp::Ordering::Greater => break,
-                std::cmp::Ordering::Less => offset = self.file.stream_position()?,
+        std::iter::from_fn(move || {
+            if offset >= self.len {
+                return None;
             }
-        }
-        Ok(None)
+            let result = StoredRecord::read_at(&mut self.file, offset).and_then(|record| {
+                offset = self.file.stream_position()?;
+                Ok(record)
+            });
+            if result.is_err() {
+                offset = self.len;
+            }
+            Some(result)
+        })
     }
 }

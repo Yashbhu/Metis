@@ -1,5 +1,6 @@
 //! A single-node, append-only key-value store.
 
+mod merge;
 mod record;
 mod sstable;
 
@@ -93,6 +94,45 @@ impl Store {
             }
         }
         Ok(None)
+    }
+
+    /// Returns live entries in bytewise key order for the half-open range.
+    pub fn scan(&mut self, start: &[u8], end: &[u8]) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        if start > end {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "reversed scan bounds",
+            ));
+        }
+        let memory = self
+            .memtable
+            .range::<[u8], _>((
+                std::ops::Bound::Included(start),
+                std::ops::Bound::Excluded(end),
+            ))
+            .map(|(key, value)| {
+                Ok(StoredRecord {
+                    key: key.clone(),
+                    value: value.clone(),
+                })
+            });
+        let mut sources: Vec<merge::Source<'_>> = vec![Box::new(memory)];
+        for (_, table) in self.tables.iter_mut().rev() {
+            sources.push(Box::new(table.iter_from(start).skip_while(|record| {
+                record
+                    .as_ref()
+                    .is_ok_and(|record| record.key.as_slice() < start)
+            })));
+        }
+
+        let mut rows = Vec::new();
+        merge::visit(sources, Some(end), |key, value| {
+            if let Some(value) = value {
+                rows.push((key, value));
+            }
+            Ok(())
+        })?;
+        Ok(rows)
     }
 
     /// Flushes the current memtable to an immutable sorted file.
