@@ -2,17 +2,17 @@
 
 mod record;
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom};
 use std::path::Path;
 
 use record::{Record, StoredRecord};
 
-/// Stores byte keys and values in a log with an in-memory offset index.
+/// Stores byte keys and values in a log with a sorted in-memory table.
 pub struct Store {
     file: File,
-    index: HashMap<Vec<u8>, u64>,
+    memtable: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     end: u64,
 }
 
@@ -34,17 +34,17 @@ impl Store {
         }
         Ok(Self {
             file,
-            index: HashMap::new(),
+            memtable: BTreeMap::new(),
             end: 0,
         })
     }
 
-    /// Opens an existing log and rebuilds the index.
+    /// Opens an existing log and rebuilds the memtable.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         file.try_lock().map_err(io::Error::from)?;
         let len = file.metadata()?.len();
-        let mut index = HashMap::new();
+        let mut memtable = BTreeMap::new();
         let mut end = 0;
         while end < len {
             let record = match StoredRecord::read_at(&mut file, end) {
@@ -56,47 +56,36 @@ impl Store {
                 }
                 Err(error) => return Err(error),
             };
-            if record.value.is_some() {
-                index.insert(record.key, end);
-            } else {
-                index.remove(&record.key);
-            }
+            memtable.insert(record.key, record.value);
             end = file.stream_position()?;
         }
-        Ok(Self { file, index, end })
+        Ok(Self {
+            file,
+            memtable,
+            end,
+        })
     }
 
     /// Appends a value and makes it visible to subsequent reads.
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> io::Result<()> {
-        let offset = self.append(Record::Put { key, value })?;
-        self.index.insert(key.to_vec(), offset);
+        self.append(Record::Put { key, value })?;
+        self.memtable.insert(key.to_vec(), Some(value.to_vec()));
         Ok(())
     }
 
-    /// Reads the current value from its offset in the log.
+    /// Reads the current value from the memtable.
     pub fn get(&mut self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
-        let Some(&offset) = self.index.get(key) else {
-            return Ok(None);
-        };
-        let record = StoredRecord::read_at(&mut self.file, offset)?;
-        if record.key == key && record.value.is_some() {
-            Ok(record.value)
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "index points to the wrong record",
-            ))
-        }
+        Ok(self.memtable.get(key).cloned().flatten())
     }
 
-    /// Appends a deletion marker and removes the key from the index.
+    /// Appends a deletion marker and records the tombstone in the memtable.
     pub fn delete(&mut self, key: &[u8]) -> io::Result<()> {
         self.append(Record::Delete { key })?;
-        self.index.remove(key);
+        self.memtable.insert(key.to_vec(), None);
         Ok(())
     }
 
-    fn append(&mut self, record: Record<'_>) -> io::Result<u64> {
+    fn append(&mut self, record: Record<'_>) -> io::Result<()> {
         let offset = self.end;
         // A failed write may leave trailing bytes after the last complete record.
         self.file.set_len(offset)?;
@@ -105,7 +94,7 @@ impl Store {
         let end = self.file.stream_position()?;
         self.file.sync_all()?;
         self.end = end;
-        Ok(offset)
+        Ok(())
     }
 }
 

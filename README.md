@@ -1,6 +1,6 @@
 # Metis
 
-Metis is a Rust key-value database built in stages. It currently supports one process, one log file, and an in-memory key-to-offset index.
+Metis is a Rust key-value database built in stages. It currently supports one process, one log file, and a sorted in-memory table backed by a write-ahead log.
 
 Run a session with a new or existing log path:
 

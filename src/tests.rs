@@ -27,7 +27,7 @@ impl Drop for TestLog {
 }
 
 #[test]
-fn interleaved_reads_writes_and_deletes_preserve_offsets() {
+fn interleaved_reads_writes_and_deletes_return_latest_value() {
     let log = TestLog::new("offsets");
     let mut store = Store::create(&log.0).unwrap();
     store.put(b"a", b"old").unwrap();
@@ -122,4 +122,26 @@ fn rejects_corrupt_header_and_payload_without_truncating() {
         );
         assert_eq!(fs::read(&log.0).unwrap(), corrupt);
     }
+}
+
+#[test]
+fn replay_restores_sorted_values_and_tombstones() {
+    let log = TestLog::new("memtable");
+    let mut store = Store::create(&log.0).unwrap();
+    store.put(b"z", b"old").unwrap();
+    store.put(b"a", b"").unwrap();
+    store.delete(b"z").unwrap();
+    store.put(b"m", b"new").unwrap();
+    drop(store);
+
+    let store = Store::open(&log.0).unwrap();
+    let entries: Vec<_> = store.memtable.into_iter().collect();
+    assert_eq!(
+        entries,
+        vec![
+            (b"a".to_vec(), Some(vec![])),
+            (b"m".to_vec(), Some(b"new".to_vec())),
+            (b"z".to_vec(), None),
+        ]
+    );
 }
