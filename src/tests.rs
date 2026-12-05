@@ -13,16 +13,18 @@ impl TestLog {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        Self(std::env::temp_dir().join(format!(
+        let dir = std::env::temp_dir().join(format!(
             "metis-{name}-{}-{timestamp}.log",
             std::process::id()
-        )))
+        ));
+        fs::create_dir(&dir).unwrap();
+        Self(dir.join("store.log"))
     }
 }
 
 impl Drop for TestLog {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_dir_all(self.0.parent().unwrap());
     }
 }
 
@@ -144,4 +146,19 @@ fn replay_restores_sorted_values_and_tombstones() {
             (b"z".to_vec(), None),
         ]
     );
+}
+
+#[test]
+fn flush_reads_values_and_tombstones_from_sorted_files() {
+    let log = TestLog::new("flush");
+    let mut store = Store::create(&log.0).unwrap();
+    store.put(b"z", b"last").unwrap();
+    store.put(b"a", b"first").unwrap();
+    store.flush().unwrap();
+    assert!(store.memtable.is_empty());
+    assert_eq!(store.get(b"a").unwrap().as_deref(), Some(&b"first"[..]));
+    assert_eq!(store.get(b"z").unwrap().as_deref(), Some(&b"last"[..]));
+    store.delete(b"a").unwrap();
+    store.flush().unwrap();
+    assert_eq!(store.get(b"a").unwrap(), None);
 }

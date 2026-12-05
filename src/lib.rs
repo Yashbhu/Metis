@@ -1,19 +1,23 @@
 //! A single-node, append-only key-value store.
 
 mod record;
+mod sstable;
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use record::{Record, StoredRecord};
+use sstable::Table;
 
 /// Stores byte keys and values in a log with a sorted in-memory table.
 pub struct Store {
     file: File,
     memtable: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     end: u64,
+    path: PathBuf,
+    tables: Vec<(u64, Table)>,
 }
 
 impl Store {
@@ -36,12 +40,15 @@ impl Store {
             file,
             memtable: BTreeMap::new(),
             end: 0,
+            path: path.canonicalize()?,
+            tables: Vec::new(),
         })
     }
 
     /// Opens an existing log and rebuilds the memtable.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        let path = path.as_ref().canonicalize()?;
+        let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
         file.try_lock().map_err(io::Error::from)?;
         let len = file.metadata()?.len();
         let mut memtable = BTreeMap::new();
@@ -63,6 +70,8 @@ impl Store {
             file,
             memtable,
             end,
+            path,
+            tables: Vec::new(),
         })
     }
 
@@ -73,9 +82,56 @@ impl Store {
         Ok(())
     }
 
-    /// Reads the current value from the memtable.
+    /// Reads the current value, checking newer data first.
     pub fn get(&mut self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
-        Ok(self.memtable.get(key).cloned().flatten())
+        if let Some(value) = self.memtable.get(key) {
+            return Ok(value.clone());
+        }
+        for (_, table) in self.tables.iter_mut().rev() {
+            if let Some(record) = table.get(key)? {
+                return Ok(record.value);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Flushes the current memtable to an immutable sorted file.
+    pub fn flush(&mut self) -> io::Result<()> {
+        if self.memtable.is_empty() {
+            return Ok(());
+        }
+        let (id, mut table) = self.create_table()?;
+        for (key, value) in &self.memtable {
+            table.append(key, value.as_deref())?;
+        }
+        table.sync()?;
+        self.tables.push((id, table));
+        self.memtable.clear();
+        Ok(())
+    }
+
+    fn create_table(&self) -> io::Result<(u64, Table)> {
+        let mut id = self.tables.last().map_or(0, |(id, _)| *id);
+        loop {
+            id = id
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("table IDs exhausted"))?;
+            match Table::create(&self.table_path(id)) {
+                Ok(table) => return Ok((id, table)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn table_path(&self, id: u64) -> PathBuf {
+        self.sidecar(&format!(".sst.{id}"))
+    }
+
+    fn sidecar(&self, suffix: &str) -> PathBuf {
+        let mut path = self.path.as_os_str().to_owned();
+        path.push(suffix);
+        path.into()
     }
 
     /// Appends a deletion marker and records the tombstone in the memtable.
