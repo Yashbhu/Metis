@@ -1,6 +1,6 @@
 # Metis
 
-Metis is a Rust key-value database built in stages. It currently supports one process, one log file, and a sorted in-memory table backed by a write-ahead log.
+Metis is a single-node Rust key-value database with a write-ahead log and sorted disk files.
 
 Run a session with a new or existing log path:
 
@@ -21,12 +21,12 @@ The CLI takes whitespace-separated tokens. The Rust library accepts arbitrary by
 
 New records use tag 3 for puts and tag 4 for deletions. Each stores a tag and two little-endian 32-bit lengths, a CRC-32 of that header, the key and value bytes, and a CRC-32 of those bytes. Metis can still read the original unchecked tags 1 and 2.
 
-On reopen, Metis replays complete records and trims an incomplete final record. A checksum mismatch fails open. Each log supports one open handle at a time.
+On reopen, Metis rebuilds its sparse indexes, replays complete records from the active WAL, and trims an incomplete final record. It refuses to open a log with a checksum mismatch. One process owns the store path at a time.
 
 Metis syncs each put or delete before acknowledging it. A failed write or sync can leave the outcome uncertain after a restart.
 
 `flush` writes the memtable as an immutable sorted file. `scan <start> <end>` prints live entries in bytewise key order for a half-open range. `compact` merges all active sorted files and removes older versions and tombstones. Flush and compaction run on command.
 
-Keep the WAL and its `.manifest` and `.sst.*` sidecars together. On reopen, the manifest selects active files and the WAL checkpoint. Metis rebuilds the sparse indexes from the sorted files and replays records after the checkpoint. Interrupted flushes and compactions can leave unreferenced files. The WAL still retains its checkpointed prefix.
+Keep the original store path and its `.manifest`, `.wal.*`, and `.sst.*` sidecars together. Flush syncs the sorted file and a fresh WAL before publishing a manifest that references both. It then reclaims older WAL generations. The original path remains the lock file and its legacy WAL contents are truncated after migration. Older stores open directly and migrate on flush. A binary that predates WAL rotation cannot open a migrated store. Interrupted maintenance can leave unreferenced sorted files.
 
 Run `cargo bench --bench storage` for synced writes, point reads, and 128-key scans before and after compaction.

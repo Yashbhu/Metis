@@ -295,6 +295,7 @@ fn compaction_recovers_on_each_side_of_manifest_publication() {
     // Publish the replacement but leave both old files on disk, as a crash could.
     store
         .publish(super::Manifest {
+            wal: store.wal,
             checkpoint: store.checkpoint,
             tables: vec![(id, len)],
         })
@@ -328,4 +329,78 @@ fn rejects_a_table_truncated_at_a_record_boundary() {
         Store::open(&log.0).err().unwrap().kind(),
         ErrorKind::InvalidData
     );
+}
+
+#[test]
+fn rotates_legacy_wal_and_preserves_the_lock_and_unflushed_suffix() {
+    let log = TestLog::new("legacy-rotation");
+    let mut store = Store::create(&log.0).unwrap();
+    store.put(b"a", b"checkpointed").unwrap();
+
+    // A v1 manifest refers to a checkpoint in the original WAL.
+    let (id, mut table) = store.create_table().unwrap();
+    table.append(b"a", Some(b"checkpointed")).unwrap();
+    table.sync().unwrap();
+    let checkpoint = store.end;
+    store
+        .publish(super::Manifest {
+            wal: None,
+            checkpoint,
+            tables: vec![(id, table.len())],
+        })
+        .unwrap();
+    drop(table);
+    drop(store);
+
+    let mut store = Store::open(&log.0).unwrap();
+    assert!(store.memtable.is_empty());
+    store.delete(b"a").unwrap();
+    store.put(b"b", b"new").unwrap();
+    store.flush().unwrap();
+    assert_eq!(fs::metadata(&log.0).unwrap().len(), 0);
+    assert!(Store::open(&log.0).is_err());
+
+    let old = super::wal_path(&store.path, store.wal.unwrap());
+    store.put(b"c", b"rotate again").unwrap();
+    store.flush().unwrap();
+    assert!(!old.exists());
+
+    let current = super::wal_path(&store.path, store.wal.unwrap());
+    store.put(b"d", b"unflushed").unwrap();
+    let orphan = super::wal_path(&store.path, store.wal.unwrap() + 1);
+    fs::write(&orphan, b"unpublished generation").unwrap();
+    drop(store);
+
+    let mut store = Store::open(&log.0).unwrap();
+    assert!(!orphan.exists());
+    assert!(current.exists());
+    assert_eq!(store.get(b"a").unwrap(), None);
+    assert_eq!(store.get(b"b").unwrap().as_deref(), Some(&b"new"[..]));
+    assert_eq!(
+        store.get(b"c").unwrap().as_deref(),
+        Some(&b"rotate again"[..])
+    );
+    assert_eq!(store.get(b"d").unwrap().as_deref(), Some(&b"unflushed"[..]));
+}
+
+#[test]
+fn failed_wal_publication_keeps_acknowledged_data_recoverable() {
+    let log = TestLog::new("failed-publication");
+    let mut store = Store::create(&log.0).unwrap();
+    store.put(b"a", b"acknowledged").unwrap();
+    let previous = fs::read(&log.0).unwrap();
+    let temporary = super::sidecar(&store.path, ".manifest.tmp");
+    fs::create_dir(&temporary).unwrap();
+    assert!(store.flush().is_err());
+    assert_eq!(fs::read(&log.0).unwrap(), previous);
+    drop(store);
+
+    let mut store = Store::open(&log.0).unwrap();
+    assert_eq!(
+        store.get(b"a").unwrap().as_deref(),
+        Some(&b"acknowledged"[..])
+    );
+    fs::remove_dir(temporary).unwrap();
+    store.flush().unwrap();
+    assert_eq!(fs::metadata(&log.0).unwrap().len(), 0);
 }

@@ -16,7 +16,10 @@ use sstable::Table;
 
 /// Stores byte keys and values in a log with a sorted in-memory table.
 pub struct Store {
+    base: File,
     file: File,
+    wal: Option<u64>,
+    publication_failed: bool,
     memtable: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     end: u64,
     checkpoint: u64,
@@ -37,7 +40,10 @@ impl Store {
         file.sync_all()?;
         sync_parent(path)?;
         Ok(Self {
+            base: file.try_clone()?,
             file,
+            wal: None,
+            publication_failed: false,
             memtable: BTreeMap::new(),
             end: 0,
             checkpoint: 0,
@@ -49,11 +55,18 @@ impl Store {
     /// Opens an existing log and rebuilds the memtable.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().canonicalize()?;
-        let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
-        file.try_lock().map_err(io::Error::from)?;
+        let base = OpenOptions::new().read(true).write(true).open(&path)?;
+        base.try_lock().map_err(io::Error::from)?;
+        let manifest = Manifest::read(&sidecar(&path, ".manifest"))?;
+        let mut file = match manifest.wal {
+            Some(id) => OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(wal_path(&path, id))?,
+            None => base.try_clone()?,
+        };
         let len = file.metadata()?.len();
         let mut memtable = BTreeMap::new();
-        let manifest = Manifest::read(&sidecar(&path, ".manifest"))?;
         if manifest.checkpoint > len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -79,14 +92,21 @@ impl Store {
             memtable.insert(record.key, record.value);
             end = file.stream_position()?;
         }
-        Ok(Self {
+        let store = Self {
+            base,
             file,
+            wal: manifest.wal,
+            publication_failed: false,
             memtable,
             end,
             checkpoint: manifest.checkpoint,
             path,
             tables,
-        })
+        };
+        if store.wal.is_some() && sync_parent(&store.path).is_ok() {
+            store.reclaim_wals();
+        }
+        Ok(store)
     }
 
     /// Appends a value and makes it visible to subsequent reads.
@@ -150,37 +170,101 @@ impl Store {
 
     /// Flushes the current memtable to an immutable sorted file.
     pub fn flush(&mut self) -> io::Result<()> {
-        if self.end == self.checkpoint {
+        self.check_publication()?;
+        if self.end == 0 {
             return Ok(());
+        }
+        if self.end == self.checkpoint {
+            return self.rotate_wal(None);
         }
         let (id, mut table) = self.create_table()?;
         for (key, value) in &self.memtable {
             table.append(key, value.as_deref())?;
         }
         table.sync()?;
+        self.rotate_wal(Some((id, table)))
+    }
+
+    fn rotate_wal(&mut self, table: Option<(u64, Table)>) -> io::Result<()> {
+        let mut id = self.wal.unwrap_or(0);
+        let file = loop {
+            id = id
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("WAL IDs exhausted"))?;
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(wal_path(&self.path, id))
+            {
+                Ok(file) => break file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        file.sync_all()?;
         let tables = self
             .tables
             .iter()
+            .chain(table.iter())
             .map(|(id, table)| (*id, table.len()))
-            .chain(std::iter::once((id, table.len())))
             .collect();
         self.publish(Manifest {
-            checkpoint: self.end,
+            wal: Some(id),
+            checkpoint: 0,
             tables,
         })?;
-        self.tables.push((id, table));
-        self.checkpoint = self.end;
+        self.file = file;
+        self.wal = Some(id);
+        self.tables.extend(table);
+        self.end = 0;
+        self.checkpoint = 0;
         self.memtable.clear();
+        self.reclaim_wals();
         Ok(())
+    }
+
+    fn reclaim_wals(&self) {
+        // The base inode remains locked even after its legacy contents are reclaimed.
+        if self
+            .base
+            .metadata()
+            .is_ok_and(|metadata| metadata.len() != 0)
+            && self.base.set_len(0).is_ok()
+        {
+            let _ = self.base.sync_all();
+        }
+
+        // Sweep inactive generations, including files from interrupted rotations.
+        let prefix_path = sidecar(&self.path, ".wal.");
+        let prefix = prefix_path.file_name().unwrap().as_encoded_bytes();
+        if let Ok(entries) = fs::read_dir(self.path.parent().unwrap()) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let id = name
+                    .as_encoded_bytes()
+                    .strip_prefix(prefix)
+                    .and_then(|suffix| std::str::from_utf8(suffix).ok())
+                    .and_then(|suffix| suffix.parse::<u64>().ok());
+                if let Some(id) = id
+                    && Some(id) != self.wal
+                    && entry.path() == wal_path(&self.path, id)
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
     }
 
     /// Merges all active sorted files into one. Unflushed writes stay in memory and the WAL.
     pub fn compact(&mut self) -> io::Result<()> {
+        self.check_publication()?;
         if self.tables.len() < 2 {
             return Ok(());
         }
         let (id, table) = self.build_compaction()?;
         self.publish(Manifest {
+            wal: self.wal,
             checkpoint: self.checkpoint,
             tables: vec![(id, table.len())],
         })?;
@@ -226,7 +310,7 @@ impl Store {
         }
     }
 
-    fn publish(&self, manifest: Manifest) -> io::Result<()> {
+    fn publish(&mut self, manifest: Manifest) -> io::Result<()> {
         // A durable manifest must never point to a table whose directory entry can disappear.
         sync_parent(&self.path)?;
         let temporary = sidecar(&self.path, ".manifest.tmp");
@@ -235,7 +319,19 @@ impl Store {
         file.sync_all()?;
         drop(file);
         fs::rename(temporary, sidecar(&self.path, ".manifest"))?;
-        sync_parent(&self.path)
+        let result = sync_parent(&self.path);
+        // The rename may survive a failed directory sync. Reopen before any further writes.
+        self.publication_failed = result.is_err();
+        result
+    }
+
+    fn check_publication(&self) -> io::Result<()> {
+        if self.publication_failed {
+            return Err(io::Error::other(
+                "manifest publication uncertain, reopen the store",
+            ));
+        }
+        Ok(())
     }
 
     /// Appends a deletion marker and records the tombstone in the memtable.
@@ -246,6 +342,7 @@ impl Store {
     }
 
     fn append(&mut self, record: Record<'_>) -> io::Result<()> {
+        self.check_publication()?;
         let offset = self.end;
         // A failed write may leave trailing bytes after the last complete record.
         self.file.set_len(offset)?;
@@ -256,6 +353,10 @@ impl Store {
         self.end = end;
         Ok(())
     }
+}
+
+fn wal_path(path: &Path, id: u64) -> PathBuf {
+    sidecar(path, &format!(".wal.{id}"))
 }
 
 fn table_path(path: &Path, id: u64) -> PathBuf {

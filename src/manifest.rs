@@ -4,10 +4,12 @@ use std::path::Path;
 
 use crate::record::crc32;
 
-const MAGIC: &[u8; 8] = b"METIS001";
+const V1: &[u8; 8] = b"METIS001";
+const V2: &[u8; 8] = b"METIS002";
 
 #[derive(Default)]
 pub(crate) struct Manifest {
+    pub(crate) wal: Option<u64>,
     pub(crate) checkpoint: u64,
     pub(crate) tables: Vec<(u64, u64)>,
 }
@@ -20,7 +22,7 @@ impl Manifest {
             Err(error) => return Err(error),
         };
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid manifest");
-        if bytes.len() < 20 || !bytes.starts_with(MAGIC) {
+        if bytes.len() < 20 {
             return Err(invalid());
         }
         let (body, checksum) = bytes.split_at(bytes.len() - 4);
@@ -29,8 +31,18 @@ impl Manifest {
         }
 
         let number = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap());
-        let checkpoint = number(&body[8..16]);
-        let entries = body[16..].chunks_exact(16);
+        let (wal, checkpoint, entries) = match &body[..8] {
+            magic if magic == V1 => (None, number(&body[8..16]), &body[16..]),
+            magic if magic == V2 && body.len() >= 16 => {
+                let id = number(&body[8..16]);
+                if id == 0 {
+                    return Err(invalid());
+                }
+                (Some(id), 0, &body[16..])
+            }
+            _ => return Err(invalid()),
+        };
+        let entries = entries.chunks_exact(16);
         if !entries.remainder().is_empty() {
             return Err(invalid());
         }
@@ -44,12 +56,16 @@ impl Manifest {
             tables.push((id, number(&entry[8..])));
             previous = id;
         }
-        Ok(Self { checkpoint, tables })
+        Ok(Self {
+            wal,
+            checkpoint,
+            tables,
+        })
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut bytes = MAGIC.to_vec();
-        bytes.extend(self.checkpoint.to_le_bytes());
+        let mut bytes = if self.wal.is_some() { V2 } else { V1 }.to_vec();
+        bytes.extend(self.wal.unwrap_or(self.checkpoint).to_le_bytes());
         for (id, len) in &self.tables {
             bytes.extend(id.to_le_bytes());
             bytes.extend(len.to_le_bytes());
