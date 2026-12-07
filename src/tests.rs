@@ -384,6 +384,28 @@ fn rotates_legacy_wal_and_preserves_the_lock_and_unflushed_suffix() {
 }
 
 #[test]
+fn flushes_and_compacts_automatically_at_thresholds() {
+    let log = TestLog::new("automatic-maintenance");
+    let mut store = Store::create(&log.0).unwrap();
+    store.flush_bytes = 1;
+    store.put(b"a", b"old").unwrap();
+    assert!(store.memtable.is_empty());
+    assert_eq!(store.tables.len(), 1);
+    store.put(b"b", b"keep").unwrap();
+    store.put(b"a", b"new").unwrap();
+    store.delete(b"a").unwrap();
+    assert_eq!(store.tables.len(), 1);
+    assert_eq!(store.file.metadata().unwrap().len(), 0);
+    drop(store);
+
+    let mut store = Store::open(&log.0).unwrap();
+    assert_eq!(
+        store.scan(b"", b"z").unwrap(),
+        vec![(b"b".to_vec(), b"keep".to_vec())]
+    );
+}
+
+#[test]
 fn failed_wal_publication_keeps_acknowledged_data_recoverable() {
     let log = TestLog::new("failed-publication");
     let mut store = Store::create(&log.0).unwrap();

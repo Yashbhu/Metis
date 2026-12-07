@@ -14,12 +14,16 @@ use manifest::Manifest;
 use record::{Record, StoredRecord};
 use sstable::Table;
 
+const FLUSH_BYTES: u64 = 4 * 1024 * 1024;
+const COMPACT_TABLES: usize = 4;
+
 /// Stores byte keys and values in a log with a sorted in-memory table.
 pub struct Store {
     base: File,
     file: File,
     wal: Option<u64>,
     publication_failed: bool,
+    flush_bytes: u64,
     memtable: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     end: u64,
     checkpoint: u64,
@@ -44,6 +48,7 @@ impl Store {
             file,
             wal: None,
             publication_failed: false,
+            flush_bytes: FLUSH_BYTES,
             memtable: BTreeMap::new(),
             end: 0,
             checkpoint: 0,
@@ -97,6 +102,7 @@ impl Store {
             file,
             wal: manifest.wal,
             publication_failed: false,
+            flush_bytes: FLUSH_BYTES,
             memtable,
             end,
             checkpoint: manifest.checkpoint,
@@ -113,7 +119,7 @@ impl Store {
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> io::Result<()> {
         self.append(Record::Put { key, value })?;
         self.memtable.insert(key.to_vec(), Some(value.to_vec()));
-        Ok(())
+        self.after_write()
     }
 
     /// Reads the current value, checking newer data first.
@@ -334,11 +340,29 @@ impl Store {
         Ok(())
     }
 
+    fn after_write(&mut self) -> io::Result<()> {
+        let maintenance = (|| -> io::Result<()> {
+            if self.end >= self.flush_bytes {
+                self.flush()?;
+            }
+            if self.tables.len() >= COMPACT_TABLES {
+                self.compact()?;
+            }
+            Ok(())
+        })();
+        maintenance.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("write synced, maintenance failed: {error}"),
+            )
+        })
+    }
+
     /// Appends a deletion marker and records the tombstone in the memtable.
     pub fn delete(&mut self, key: &[u8]) -> io::Result<()> {
         self.append(Record::Delete { key })?;
         self.memtable.insert(key.to_vec(), None);
-        Ok(())
+        self.after_write()
     }
 
     fn append(&mut self, record: Record<'_>) -> io::Result<()> {

@@ -23,9 +23,9 @@ New records use tag 3 for puts and tag 4 for deletions. Each stores a tag and tw
 
 On reopen, Metis rebuilds its sparse indexes, replays complete records from the active WAL, and trims an incomplete final record. It refuses to open a log with a checksum mismatch. One process owns the store path at a time.
 
-Metis syncs each put or delete before acknowledging it. A failed write or sync can leave the outcome uncertain after a restart.
+Metis syncs each put or delete before acknowledging it. A failed write or sync can leave the outcome uncertain after a restart. If the write synced and subsequent maintenance failed, the error says so.
 
-`flush` writes the memtable as an immutable sorted file. `scan <start> <end>` prints live entries in bytewise key order for a half-open range. `compact` merges all active sorted files and removes older versions and tombstones. Flush and compaction run on command.
+Metis flushes when the WAL reaches 4 MiB and compacts when a write leaves at least four active sorted files. Maintenance runs inline, so a triggering write can take longer. You can also run `flush` and `compact` manually. `scan <start> <end>` returns live entries in bytewise key order for a half-open range.
 
 Keep the original store path and its `.manifest`, `.wal.*`, and `.sst.*` sidecars together. Flush syncs the sorted file and a fresh WAL before publishing a manifest that references both. It then reclaims older WAL generations. The original path remains the lock file and its legacy WAL contents are truncated after migration. Older stores open directly and migrate on flush. A binary that predates WAL rotation cannot open a migrated store. Interrupted maintenance can leave unreferenced sorted files.
 
