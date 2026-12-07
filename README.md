@@ -1,6 +1,6 @@
 # Metis
 
-Metis is a single-node Rust key-value database with a write-ahead log and sorted disk files.
+Metis is a single-node Rust key-value database with a write-ahead log, sorted disk files, and a TCP server.
 
 Run a session with a new or existing log path:
 
@@ -17,7 +17,29 @@ get fruit
 quit
 ```
 
-The CLI takes whitespace-separated tokens. The Rust library accepts arbitrary byte keys and values, including empty ones.
+The local shell takes whitespace-separated tokens. The Rust library accepts arbitrary byte keys and values, including empty ones.
+
+## TCP server and client
+
+Start the server in one terminal.
+
+```sh
+cargo run -- serve demo.log
+```
+
+Run commands from another terminal.
+
+```sh
+cargo run -- client 127.0.0.1:7411 put fruit mango
+cargo run -- client 127.0.0.1:7411 get fruit
+cargo run -- client
+```
+
+The default address is `127.0.0.1:7411`. Pass an address after the log path to choose another bind address. The protocol uses plaintext without authentication, so bind only to interfaces you trust. The server accepts up to 64 concurrent connections and executes one storage operation at a time. A slow client receiving a response does not hold the storage lock.
+
+TCP requests use the same commands as the local shell, with one newline-terminated command per request and a 1 MiB limit including the newline. Each response has a status byte (0 for success, 1 for error), an unsigned 64-bit big-endian payload length, and that many payload bytes. An empty scan returns a zero-length success response. `quit` replies and closes that connection.
+
+## Storage
 
 New records use tag 3 for puts and tag 4 for deletions. Each stores a tag and two little-endian 32-bit lengths, a CRC-32 of that header, the key and value bytes, and a CRC-32 of those bytes. Metis can still read the original unchecked tags 1 and 2.
 
