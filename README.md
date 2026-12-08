@@ -1,8 +1,17 @@
 # Metis
 
-Metis is a single-node Rust key-value database with a write-ahead log, sorted disk files, and a TCP server.
+Metis is a key-value database built from scratch in Rust. You can run the storage engine locally or serve it over TCP. A separate Raft core implements leader election and replication, with three-node tests driven by simulated message delivery. The TCP server runs one storage node today.
 
-Run a session with a new or existing log path:
+| Component | Status |
+| --- | --- |
+| Storage engine | Durable writes, WAL recovery and reclamation, ordered scans, automatic flush and compaction, and a memtable value arena |
+| TCP server and CLI | Multiple concurrent clients. The server executes one storage operation at a time. |
+| Raft core | Fixed membership, durable votes and log entries, majority commit, and follower catch-up |
+| Cluster mode | Planned. Peer transport, timers, and applying committed writes through the TCP server come next. |
+
+## Quick start
+
+Open a local session with a new or existing log path.
 
 ```sh
 cargo run -- demo.log
@@ -10,14 +19,14 @@ cargo run -- demo.log
 
 ```text
 put fruit mango
+put herb basil
 get fruit
-put fruit pear
-delete fruit
-get fruit
+scan a z
+delete herb
 quit
 ```
 
-The local shell takes whitespace-separated tokens. The Rust library accepts arbitrary byte keys and values, including empty ones.
+The local shell takes whitespace-separated tokens. The Rust library accepts arbitrary byte keys and values, including empty ones. `scan <start> <end>` prints live entries in bytewise key order. The start is inclusive and the end is exclusive.
 
 ## TCP server and client
 
@@ -49,18 +58,31 @@ On reopen, Metis rebuilds its sparse indexes, replays complete records from the 
 
 Metis syncs each put or delete before acknowledging it. A failed write or sync can leave the outcome uncertain after a restart. If the write synced and subsequent maintenance failed, the error says so.
 
-Metis flushes when the WAL reaches 4 MiB and compacts when a write leaves at least four active sorted files. Maintenance runs inline, so a triggering write can take longer. You can also run `flush` and `compact` manually. `scan <start> <end>` returns live entries in bytewise key order for a half-open range.
+Metis flushes when the WAL reaches 4 MiB and compacts when a write leaves at least four active sorted files. Maintenance runs inline, so a triggering write can take longer. You can also run `flush` and `compact` manually.
 
 Keep the original store path and its `.manifest`, `.wal.*`, and `.sst.*` sidecars together. Flush syncs the sorted file and a fresh WAL before publishing a manifest that references both. It then reclaims older WAL generations. The original path remains the lock file and its legacy WAL contents are truncated after migration. Older stores open directly and migrate on flush. A binary that predates WAL rotation cannot open a migrated store. Interrupted maintenance can leave unreferenced sorted files.
 
-Run `cargo bench --bench storage` for synced writes, point reads, and 128-key scans before and after compaction.
-
 ## Raft core
 
-The `metis::raft` library elects a leader, replicates a log, and commits entries after durable replication to a majority. Membership is fixed. On election, the leader appends a no-op in its term so it can safely commit entries inherited from earlier terms.
+The [Raft core](src/raft/mod.rs) elects a leader, replicates a log, and commits entries after durable replication to a majority. Membership is fixed. On election, the leader appends a no-op in its term so it can safely commit entries inherited from earlier terms.
 
-The caller drives `campaign` and `heartbeat`, delivers `Message` values, and uses `Step::reset_election_timer` to update election deadlines. A driver should apply `committed()` entries in order and acknowledge a proposal only after `is_committed` succeeds and the command has been applied. The existing TCP server still runs on one node.
+The caller drives `campaign` and `heartbeat`, delivers `Message` values, and uses `Step::reset_election_timer` to update election deadlines. A driver should apply `committed()` entries in order and acknowledge a proposal only after `is_committed` succeeds and the command has been applied.
 
-`FileStorage` stores terms, votes, log entries, and the commit index in a checksummed file. It rewrites and syncs the full log on a durable change. Raft snapshots and log compaction will be needed for long-running clusters.
+[`FileStorage`](src/raft/disk.rs) stores terms, votes, log entries, and the commit index in a checksummed file. It rewrites and syncs the full log on a durable change. Raft snapshots and log compaction will be needed for long-running clusters.
 
-Run `cargo test --locked raft::tests` to exercise election and failover with deterministic message delivery, restart from disk, and healing after a partition.
+## Tests and benchmarks
+
+```sh
+cargo test --locked
+cargo test --locked raft::tests
+cargo bench --bench storage
+```
+
+The full suite covers crash recovery and concurrent TCP clients. The Raft tests simulate message reordering, leader loss, and partitions, and verify restart from disk. The storage benchmark measures synced writes, point reads, and 128-key scans before and after compaction.
+
+## Roadmap
+
+1. Wire Raft into the TCP server and run three Metis processes that exchange peer messages, elect a leader, and apply committed writes.
+2. Verify failover across processes and add linearizable reads.
+3. Add Raft snapshots and log compaction so followers can catch up without replaying the entire log.
+4. Model-check the Raft state machine with Stateright, then explore sharding and rebalancing.
