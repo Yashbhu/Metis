@@ -1,16 +1,18 @@
 //! A single-node LSM key-value store.
 
 mod manifest;
+mod memtable;
 mod merge;
 mod record;
 mod sstable;
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use manifest::Manifest;
+use memtable::Memtable;
 use record::{Record, StoredRecord};
 use sstable::Table;
 
@@ -24,7 +26,7 @@ pub struct Store {
     wal: Option<u64>,
     publication_failed: bool,
     flush_bytes: u64,
-    memtable: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    memtable: Memtable,
     end: u64,
     checkpoint: u64,
     path: PathBuf,
@@ -49,7 +51,7 @@ impl Store {
             wal: None,
             publication_failed: false,
             flush_bytes: FLUSH_BYTES,
-            memtable: BTreeMap::new(),
+            memtable: Memtable::default(),
             end: 0,
             checkpoint: 0,
             path: path.canonicalize()?,
@@ -71,7 +73,7 @@ impl Store {
             None => base.try_clone()?,
         };
         let len = file.metadata()?.len();
-        let mut memtable = BTreeMap::new();
+        let mut memtable = Memtable::default();
         if manifest.checkpoint > len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -94,7 +96,7 @@ impl Store {
                 }
                 Err(error) => return Err(error),
             };
-            memtable.insert(record.key, record.value);
+            memtable.insert(Cow::Owned(record.key), record.value.as_deref());
             end = file.stream_position()?;
         }
         let store = Self {
@@ -118,14 +120,14 @@ impl Store {
     /// Appends a value and makes it visible to subsequent reads.
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> io::Result<()> {
         self.append(Record::Put { key, value })?;
-        self.memtable.insert(key.to_vec(), Some(value.to_vec()));
+        self.memtable.insert(Cow::Borrowed(key), Some(value));
         self.after_write()
     }
 
     /// Reads the current value, checking newer data first.
     pub fn get(&mut self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
         if let Some(value) = self.memtable.get(key) {
-            return Ok(value.clone());
+            return Ok(value.map(<[u8]>::to_vec));
         }
         for (_, table) in self.tables.iter_mut().rev() {
             if let Some(record) = table.get(key)? {
@@ -143,18 +145,12 @@ impl Store {
                 "reversed scan bounds",
             ));
         }
-        let memory = self
-            .memtable
-            .range::<[u8], _>((
-                std::ops::Bound::Included(start),
-                std::ops::Bound::Excluded(end),
-            ))
-            .map(|(key, value)| {
-                Ok(StoredRecord {
-                    key: key.clone(),
-                    value: value.clone(),
-                })
-            });
+        let memory = self.memtable.range(start, end).map(|(key, value)| {
+            Ok(StoredRecord {
+                key: key.to_vec(),
+                value: value.map(<[u8]>::to_vec),
+            })
+        });
         let mut sources: Vec<merge::Source<'_>> = vec![Box::new(memory)];
         for (_, table) in self.tables.iter_mut().rev() {
             sources.push(Box::new(table.iter_from(start).skip_while(|record| {
@@ -184,8 +180,8 @@ impl Store {
             return self.rotate_wal(None);
         }
         let (id, mut table) = self.create_table()?;
-        for (key, value) in &self.memtable {
-            table.append(key, value.as_deref())?;
+        for (key, value) in self.memtable.iter() {
+            table.append(key, value)?;
         }
         table.sync()?;
         self.rotate_wal(Some((id, table)))
@@ -225,7 +221,7 @@ impl Store {
         self.tables.extend(table);
         self.end = 0;
         self.checkpoint = 0;
-        self.memtable.clear();
+        self.memtable = Memtable::default();
         self.reclaim_wals();
         Ok(())
     }
@@ -361,7 +357,7 @@ impl Store {
     /// Appends a deletion marker and records the tombstone in the memtable.
     pub fn delete(&mut self, key: &[u8]) -> io::Result<()> {
         self.append(Record::Delete { key })?;
-        self.memtable.insert(key.to_vec(), None);
+        self.memtable.insert(Cow::Borrowed(key), None);
         self.after_write()
     }
 

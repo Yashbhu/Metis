@@ -137,13 +137,13 @@ fn replay_restores_sorted_values_and_tombstones() {
     drop(store);
 
     let store = Store::open(&log.0).unwrap();
-    let entries: Vec<_> = store.memtable.into_iter().collect();
+    let entries: Vec<_> = store.memtable.iter().collect();
     assert_eq!(
         entries,
         vec![
-            (b"a".to_vec(), Some(vec![])),
-            (b"m".to_vec(), Some(b"new".to_vec())),
-            (b"z".to_vec(), None),
+            (&b"a"[..], Some(&b""[..])),
+            (&b"m"[..], Some(&b"new"[..])),
+            (&b"z"[..], None),
         ]
     );
 }
@@ -155,7 +155,7 @@ fn flush_reads_values_and_tombstones_from_sorted_files() {
     store.put(b"z", b"last").unwrap();
     store.put(b"a", b"first").unwrap();
     store.flush().unwrap();
-    assert!(store.memtable.is_empty());
+    assert!(store.memtable.iter().next().is_none());
     assert_eq!(store.get(b"a").unwrap().as_deref(), Some(&b"first"[..]));
     assert_eq!(store.get(b"z").unwrap().as_deref(), Some(&b"last"[..]));
     store.delete(b"a").unwrap();
@@ -224,7 +224,7 @@ fn interrupted_flush_leaves_the_manifest_and_wal_authoritative() {
 
     let mut store = Store::open(&log.0).unwrap();
     assert_eq!(store.tables.len(), 1);
-    assert_eq!(store.memtable.len(), 2);
+    assert_eq!(store.memtable.iter().count(), 2);
     assert_eq!(store.get(b"a").unwrap(), None);
     assert_eq!(store.get(b"b").unwrap().as_deref(), Some(&b"wal"[..]));
     store.flush().unwrap();
@@ -232,7 +232,7 @@ fn interrupted_flush_leaves_the_manifest_and_wal_authoritative() {
     drop(store);
 
     let mut store = Store::open(&log.0).unwrap();
-    assert!(store.memtable.is_empty());
+    assert!(store.memtable.iter().next().is_none());
     assert_eq!(store.get(b"a").unwrap(), None);
     assert_eq!(store.get(b"b").unwrap().as_deref(), Some(&b"wal"[..]));
 }
@@ -353,7 +353,7 @@ fn rotates_legacy_wal_and_preserves_the_lock_and_unflushed_suffix() {
     drop(store);
 
     let mut store = Store::open(&log.0).unwrap();
-    assert!(store.memtable.is_empty());
+    assert!(store.memtable.iter().next().is_none());
     store.delete(b"a").unwrap();
     store.put(b"b", b"new").unwrap();
     store.flush().unwrap();
@@ -389,7 +389,7 @@ fn flushes_and_compacts_automatically_at_thresholds() {
     let mut store = Store::create(&log.0).unwrap();
     store.flush_bytes = 1;
     store.put(b"a", b"old").unwrap();
-    assert!(store.memtable.is_empty());
+    assert!(store.memtable.iter().next().is_none());
     assert_eq!(store.tables.len(), 1);
     store.put(b"b", b"keep").unwrap();
     store.put(b"a", b"new").unwrap();

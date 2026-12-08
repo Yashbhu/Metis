@@ -41,6 +41,8 @@ TCP requests use the same commands as the local shell, with one newline-terminat
 
 ## Storage
 
+The memtable stores values in one byte arena. It reclaims space from overwritten and deleted values once obsolete bytes reach 64 KiB and account for at least half the arena. Flush releases the arena after publishing the new WAL and sorted file.
+
 New records use tag 3 for puts and tag 4 for deletions. Each stores a tag and two little-endian 32-bit lengths, a CRC-32 of that header, the key and value bytes, and a CRC-32 of those bytes. Metis can still read the original unchecked tags 1 and 2.
 
 On reopen, Metis rebuilds its sparse indexes, replays complete records from the active WAL, and trims an incomplete final record. It refuses to open a log with a checksum mismatch. One process owns the store path at a time.
