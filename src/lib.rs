@@ -3,6 +3,7 @@
 mod manifest;
 mod memtable;
 mod merge;
+pub mod raft;
 mod record;
 mod sstable;
 

@@ -54,3 +54,11 @@ Metis flushes when the WAL reaches 4 MiB and compacts when a write leaves at lea
 Keep the original store path and its `.manifest`, `.wal.*`, and `.sst.*` sidecars together. Flush syncs the sorted file and a fresh WAL before publishing a manifest that references both. It then reclaims older WAL generations. The original path remains the lock file and its legacy WAL contents are truncated after migration. Older stores open directly and migrate on flush. A binary that predates WAL rotation cannot open a migrated store. Interrupted maintenance can leave unreferenced sorted files.
 
 Run `cargo bench --bench storage` for synced writes, point reads, and 128-key scans before and after compaction.
+
+## Raft core
+
+The `metis::raft` library elects a leader, replicates a log, and commits entries after durable replication to a majority. Membership is fixed. On election, the leader appends a no-op in its term so it can safely commit entries inherited from earlier terms.
+
+The caller drives `campaign` and `heartbeat`, delivers `Message` values, and uses `Step::reset_election_timer` to update election deadlines. A driver should apply `committed()` entries in order and acknowledge a proposal only after `is_committed` succeeds and the command has been applied. The existing TCP server still runs on one node.
+
+Run `cargo test --locked raft::tests` to exercise election and failover with deterministic message delivery and healing after a partition. The included in-memory backend is for tests.
