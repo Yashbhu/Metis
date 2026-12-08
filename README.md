@@ -61,4 +61,6 @@ The `metis::raft` library elects a leader, replicates a log, and commits entries
 
 The caller drives `campaign` and `heartbeat`, delivers `Message` values, and uses `Step::reset_election_timer` to update election deadlines. A driver should apply `committed()` entries in order and acknowledge a proposal only after `is_committed` succeeds and the command has been applied. The existing TCP server still runs on one node.
 
-Run `cargo test --locked raft::tests` to exercise election and failover with deterministic message delivery and healing after a partition. The included in-memory backend is for tests.
+`FileStorage` stores terms, votes, log entries, and the commit index in a checksummed file. It rewrites and syncs the full log on a durable change. Raft snapshots and log compaction will be needed for long-running clusters.
+
+Run `cargo test --locked raft::tests` to exercise election and failover with deterministic message delivery, restart from disk, and healing after a partition.

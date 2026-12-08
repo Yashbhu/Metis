@@ -1,7 +1,11 @@
 //! Fixed-membership Raft. The caller delivers messages and drives election and heartbeat timers.
 
+mod disk;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+
+pub use disk::FileStorage;
 
 pub type NodeId = u64;
 type Term = u64;

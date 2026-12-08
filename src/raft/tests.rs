@@ -1,8 +1,41 @@
 use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::*;
 
 const MEMBERS: [NodeId; 3] = [1, 2, 3];
+
+struct Directory(PathBuf);
+
+impl Directory {
+    fn create() -> Self {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("metis-raft-{}-{timestamp}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn disk_node(dir: &Path, id: NodeId) -> Node<FileStorage> {
+    Node::open(
+        id,
+        MEMBERS.to_vec(),
+        FileStorage::open(dir.join(id.to_string())).unwrap(),
+    )
+    .unwrap()
+}
 
 fn put(key: &[u8], value: &[u8]) -> Command {
     Command::Put {
@@ -49,6 +82,70 @@ fn deliver<S: Storage>(
 }
 
 #[test]
+fn acknowledged_writes_survive_a_leader_loss_and_restart() {
+    let workdir = Directory::create();
+    let mut nodes = MEMBERS.map(|id| Some(disk_node(&workdir.0, id)));
+    let messages = nodes[0].as_mut().unwrap().campaign().unwrap().messages;
+    deliver(&mut nodes, messages, |_, _| true);
+    assert_eq!(nodes[0].as_ref().unwrap().role(), Role::Leader);
+
+    let (write, messages) = nodes[0]
+        .as_mut()
+        .unwrap()
+        .propose(put(b"a", b"old"))
+        .unwrap();
+    assert!(!nodes[0].as_ref().unwrap().is_committed(write));
+    // Commit using just one follower, and drop the leader's commit notification.
+    let append = messages
+        .into_iter()
+        .find(|message| message.to == 2)
+        .unwrap();
+    let response = nodes[1]
+        .as_mut()
+        .unwrap()
+        .receive(append)
+        .unwrap()
+        .messages
+        .pop()
+        .unwrap();
+    nodes[0].as_mut().unwrap().receive(response).unwrap();
+    assert!(nodes[0].as_ref().unwrap().is_committed(write));
+    assert!(!nodes[1].as_ref().unwrap().is_committed(write));
+
+    // Restart the follower that acknowledged the log entry, then elect it with the third node.
+    nodes[0] = None;
+    nodes[1] = None;
+    nodes[1] = Some(disk_node(&workdir.0, 2));
+    let messages = nodes[1].as_mut().unwrap().campaign().unwrap().messages;
+    deliver(&mut nodes, messages, |_, _| true);
+    assert!(nodes[1].as_ref().unwrap().is_committed(write));
+    assert_eq!(nodes[1].as_ref().unwrap().role(), Role::Leader);
+
+    let (next, messages) = nodes[1]
+        .as_mut()
+        .unwrap()
+        .propose(put(b"b", b"new"))
+        .unwrap();
+    deliver(&mut nodes, messages, |_, _| true);
+    assert!(nodes[1].as_ref().unwrap().is_committed(next));
+    nodes[0] = Some(disk_node(&workdir.0, 1));
+    let messages = nodes[1].as_ref().unwrap().heartbeat().unwrap();
+    deliver(&mut nodes, messages, |_, _| true);
+    assert!(nodes[0].as_ref().unwrap().is_committed(next));
+
+    let mut store = crate::Store::create(workdir.0.join("kv")).unwrap();
+    for entry in nodes[1].as_ref().unwrap().committed().unwrap() {
+        match &entry.command {
+            Some(Command::Put { key, value }) => store.put(key, value).unwrap(),
+            Some(Command::Delete { key }) => store.delete(key).unwrap(),
+            None => {}
+        }
+    }
+    assert_eq!(store.get(b"a").unwrap().as_deref(), Some(&b"old"[..]));
+    assert_eq!(store.get(b"b").unwrap().as_deref(), Some(&b"new"[..]));
+}
+
+#[test]
 fn partitioned_leader_cannot_commit_and_conflicting_suffix_is_repaired() {
     let mut nodes =
         MEMBERS.map(|id| Some(Node::open(id, MEMBERS.to_vec(), MemoryStorage::default()).unwrap()));
@@ -90,6 +187,47 @@ fn partitioned_leader_cannot_commit_and_conflicting_suffix_is_repaired() {
 }
 
 #[test]
+fn persisted_vote_survives_restart_and_stale_candidates_are_rejected() {
+    let workdir = Directory::create();
+    let vote = |from, term, last_index, last_term| Message {
+        from,
+        to: 2,
+        term,
+        rpc: Rpc::RequestVote {
+            last_index,
+            last_term,
+        },
+    };
+    let mut node = disk_node(&workdir.0, 2);
+    let reply = node.receive(vote(1, 1, 0, 0)).unwrap();
+    assert!(reply.reset_election_timer);
+    assert_eq!(reply.messages[0].rpc, Rpc::Vote { granted: true });
+    drop(node);
+    let mut node = disk_node(&workdir.0, 2);
+    let reply = node.receive(vote(3, 1, 0, 0)).unwrap();
+    assert!(!reply.reset_election_timer);
+    assert_eq!(reply.messages[0].rpc, Rpc::Vote { granted: false });
+
+    node.receive(Message {
+        from: 1,
+        to: 2,
+        term: 1,
+        rpc: Rpc::Append {
+            previous: 0,
+            previous_term: 0,
+            entries: vec![Entry {
+                term: 1,
+                command: None,
+            }],
+            commit: 0,
+        },
+    })
+    .unwrap();
+    let reply = node.receive(vote(3, 2, 0, 0)).unwrap();
+    assert_eq!(reply.messages[0].rpc, Rpc::Vote { granted: false });
+}
+
+#[test]
 fn delayed_heartbeat_does_not_truncate_entries_or_commit_an_unmatched_suffix() {
     let mut node = Node::open(2, MEMBERS.to_vec(), MemoryStorage::default()).unwrap();
     let append = |term, previous, previous_term, entries, commit| Message {
@@ -112,6 +250,41 @@ fn delayed_heartbeat_does_not_truncate_entries_or_commit_an_unmatched_suffix() {
     node.receive(append(2, 0, 0, vec![], 1)).unwrap();
     assert_eq!(node.state.log, vec![older]);
     assert!(node.committed().unwrap().is_empty());
+}
+
+#[test]
+fn file_storage_rejects_conflicting_membership_and_corrupted_state() {
+    let workdir = Directory::create();
+    let path = workdir.0.join("1");
+    let node = disk_node(&workdir.0, 1);
+    assert!(FileStorage::open(&path).is_err());
+    drop(node);
+    assert!(Node::open(1, vec![1, 2, 4], FileStorage::open(&path).unwrap()).is_err());
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[12] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    let error = FileStorage::open(path).unwrap().load().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn a_persistence_failure_suppresses_replies_and_halts_the_node() {
+    let workdir = Directory::create();
+    let mut node = disk_node(&workdir.0, 2);
+    fs::create_dir(workdir.0.join("2.tmp")).unwrap();
+    let vote = Message {
+        from: 1,
+        to: 2,
+        term: 1,
+        rpc: Rpc::RequestVote {
+            last_index: 0,
+            last_term: 0,
+        },
+    };
+    assert!(node.receive(vote).is_err());
+    assert!(node.campaign().is_err());
+    assert!(node.heartbeat().is_err());
+    assert!(node.committed().is_err());
 }
 
 #[test]
