@@ -1,6 +1,7 @@
 //! Fixed-membership Raft. The caller delivers messages and drives election and heartbeat timers.
 
 mod disk;
+pub mod wire;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -12,6 +13,7 @@ type Term = u64;
 type Index = usize;
 
 const APPEND_BATCH: usize = 64;
+const APPEND_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -236,6 +238,19 @@ impl<S: Storage> Node<S> {
     }
 
     pub fn propose(&mut self, command: Command) -> io::Result<(Proposal, Vec<Message>)> {
+        self.propose_entry(Some(command))
+    }
+
+    /// A no-op can act as a quorum barrier before a read.
+    pub fn propose_barrier(&mut self) -> io::Result<(Proposal, Vec<Message>)> {
+        self.propose_entry(None)
+    }
+
+    pub fn uncommitted_len(&self) -> usize {
+        self.state.log.len() - self.state.commit
+    }
+
+    fn propose_entry(&mut self, command: Option<Command>) -> io::Result<(Proposal, Vec<Message>)> {
         self.ensure_running()?;
         if self.role != Role::Leader {
             return Err(io::Error::new(
@@ -246,7 +261,7 @@ impl<S: Storage> Node<S> {
 
         self.state.log.push(Entry {
             term: self.state.term,
-            command: Some(command),
+            command,
         });
         self.dirty = true;
         let proposal = Proposal {
@@ -474,7 +489,22 @@ impl<S: Storage> Node<S> {
 
     fn append_message(&self, peer: NodeId) -> Message {
         let previous = self.peers[&peer].next - 1;
-        let end = (previous + APPEND_BATCH).min(self.state.log.len());
+        let mut bytes = 0usize;
+        let count = self.state.log[previous..]
+            .iter()
+            .take(APPEND_BATCH)
+            .take_while(|entry| {
+                let first = bytes == 0;
+                let size = match &entry.command {
+                    Some(Command::Put { key, value }) => 25 + key.len() + value.len(),
+                    Some(Command::Delete { key }) => 17 + key.len(),
+                    None => 9,
+                };
+                bytes = bytes.saturating_add(size);
+                first || bytes <= APPEND_BYTES
+            })
+            .count();
+        let end = previous + count;
         self.message(
             peer,
             Rpc::Append {

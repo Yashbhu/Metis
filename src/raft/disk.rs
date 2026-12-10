@@ -72,22 +72,26 @@ fn encode(state: &DurableState) -> Vec<u8> {
         bytes.extend(id.to_le_bytes());
     }
     for entry in &state.log {
-        bytes.extend(entry.term.to_le_bytes());
-        match &entry.command {
-            None => bytes.push(0),
-            Some(Command::Put { key, value }) => {
-                bytes.push(1);
-                write_bytes(&mut bytes, key);
-                write_bytes(&mut bytes, value);
-            }
-            Some(Command::Delete { key }) => {
-                bytes.push(2);
-                write_bytes(&mut bytes, key);
-            }
-        }
+        write_entry(&mut bytes, entry);
     }
     bytes.extend(crc32(&[&bytes]).to_le_bytes());
     bytes
+}
+
+pub(super) fn write_entry(bytes: &mut Vec<u8>, entry: &Entry) {
+    bytes.extend(entry.term.to_le_bytes());
+    match &entry.command {
+        None => bytes.push(0),
+        Some(Command::Put { key, value }) => {
+            bytes.push(1);
+            write_bytes(bytes, key);
+            write_bytes(bytes, value);
+        }
+        Some(Command::Delete { key }) => {
+            bytes.push(2);
+            write_bytes(bytes, key);
+        }
+    }
 }
 
 fn write_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -125,26 +129,12 @@ fn decode(bytes: &[u8]) -> io::Result<DurableState> {
     let mut log = Vec::new();
     let mut prior_term = 0;
     while !body.is_empty() {
-        let entry_term = read_u64(&mut body)?;
-        if entry_term == 0 || entry_term < prior_term || entry_term > term {
+        let entry = read_entry(&mut body)?;
+        if entry.term == 0 || entry.term < prior_term || entry.term > term {
             return Err(invalid());
         }
-        let command = match take(&mut body, 1)?[0] {
-            0 => None,
-            1 => Some(Command::Put {
-                key: read_bytes(&mut body)?,
-                value: read_bytes(&mut body)?,
-            }),
-            2 => Some(Command::Delete {
-                key: read_bytes(&mut body)?,
-            }),
-            _ => return Err(invalid()),
-        };
-        log.push(Entry {
-            term: entry_term,
-            command,
-        });
-        prior_term = entry_term;
+        prior_term = entry.term;
+        log.push(entry);
     }
     if commit > log.len() {
         return Err(invalid());
@@ -159,17 +149,33 @@ fn decode(bytes: &[u8]) -> io::Result<DurableState> {
     })
 }
 
+pub(super) fn read_entry(body: &mut &[u8]) -> io::Result<Entry> {
+    let term = read_u64(body)?;
+    let command = match take(body, 1)?[0] {
+        0 => None,
+        1 => Some(Command::Put {
+            key: read_bytes(body)?,
+            value: read_bytes(body)?,
+        }),
+        2 => Some(Command::Delete {
+            key: read_bytes(body)?,
+        }),
+        _ => return Err(invalid()),
+    };
+    Ok(Entry { term, command })
+}
+
 fn take<'a>(input: &mut &'a [u8], length: usize) -> io::Result<&'a [u8]> {
     let (prefix, suffix) = input.split_at_checked(length).ok_or_else(invalid)?;
     *input = suffix;
     Ok(prefix)
 }
 
-fn read_u64(input: &mut &[u8]) -> io::Result<u64> {
+pub(super) fn read_u64(input: &mut &[u8]) -> io::Result<u64> {
     Ok(u64::from_le_bytes(take(input, 8)?.try_into().unwrap()))
 }
 
-fn read_len(input: &mut &[u8]) -> io::Result<usize> {
+pub(super) fn read_len(input: &mut &[u8]) -> io::Result<usize> {
     read_u64(input)?.try_into().map_err(|_| invalid())
 }
 
