@@ -19,10 +19,29 @@ const ERROR: u8 = 1;
 
 pub fn serve(store: Store, address: &str) -> io::Result<()> {
     let listener = TcpListener::bind(address)?;
+    let store = Mutex::new(store);
+    serve_listener(listener, move |command, output| {
+        let mut store = store
+            .lock()
+            .map_err(|_| io::Error::other("store lock poisoned"))?;
+        command.execute(&mut store, output)
+    })
+}
+
+pub fn serve_listener(
+    listener: TcpListener,
+    execute: impl Fn(Command<'_>, &mut Vec<u8>) -> io::Result<()> + Send + Sync + 'static,
+) -> io::Result<()> {
     println!("Listening on {}", listener.local_addr()?);
     io::stdout().flush()?;
+    accept(listener, move |stream| handle(stream, &execute))
+}
 
-    let store = Arc::new(Mutex::new(store));
+pub fn accept(
+    listener: TcpListener,
+    handle: impl Fn(TcpStream) -> io::Result<()> + Send + Sync + 'static,
+) -> io::Result<()> {
+    let handle = Arc::new(handle);
     let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let stream = match stream {
@@ -36,10 +55,10 @@ pub fn serve(store: Store, address: &str) -> io::Result<()> {
         }
         active.fetch_add(1, Ordering::Relaxed);
         let connection = Connection(Arc::clone(&active));
-        let store = Arc::clone(&store);
+        let handle = Arc::clone(&handle);
         if let Err(error) = thread::Builder::new().spawn(move || {
             let _connection = connection;
-            if let Err(error) = handle(stream, &store)
+            if let Err(error) = handle(stream)
                 && !matches!(
                     error.kind(),
                     io::ErrorKind::TimedOut
@@ -65,7 +84,10 @@ impl Drop for Connection {
     }
 }
 
-fn handle(mut stream: TcpStream, store: &Mutex<Store>) -> io::Result<()> {
+fn handle(
+    mut stream: TcpStream,
+    execute: &impl Fn(Command<'_>, &mut Vec<u8>) -> io::Result<()>,
+) -> io::Result<()> {
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     stream.set_nodelay(true)?;
@@ -93,18 +115,10 @@ fn handle(mut stream: TcpStream, store: &Mutex<Store>) -> io::Result<()> {
         match Command::parse(&line) {
             Ok(Some(Command::Quit)) => return send(&mut stream, OK, b""),
             Ok(None) => send(&mut stream, OK, b"")?,
-            Ok(Some(command)) => {
-                let result = {
-                    let mut store = store
-                        .lock()
-                        .map_err(|_| io::Error::other("store lock poisoned"))?;
-                    command.execute(&mut store, &mut response)
-                };
-                match result {
-                    Ok(()) => send(&mut stream, OK, &response)?,
-                    Err(error) => send(&mut stream, ERROR, format!("{error}\n").as_bytes())?,
-                }
-            }
+            Ok(Some(command)) => match execute(command, &mut response) {
+                Ok(()) => send(&mut stream, OK, &response)?,
+                Err(error) => send(&mut stream, ERROR, format!("{error}\n").as_bytes())?,
+            },
             Err(error) => send(&mut stream, ERROR, format!("{error}\n").as_bytes())?,
         }
     }

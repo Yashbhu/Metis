@@ -1,3 +1,4 @@
+mod cluster;
 mod commands;
 mod net;
 
@@ -27,10 +28,15 @@ fn main() -> ExitCode {
 
 fn run(args: &[OsString]) -> io::Result<bool> {
     match args {
-        [path] if path != "serve" && path != "client" => local(open(path.as_ref())?)?,
+        [path] if path != "serve" && path != "client" && path != "cluster" => {
+            local(open(path.as_ref())?)?
+        }
         [mode, path, address @ ..] if mode == "serve" && address.len() <= 1 => {
             let address = argument(address.first(), DEFAULT_ADDRESS)?;
             net::serve(open(path.as_ref())?, address)?;
+        }
+        [mode, dir, id, members @ ..] if mode == "cluster" && !members.is_empty() => {
+            cluster::serve(dir.as_ref(), id, members)?;
         }
         [mode, address, command @ ..] if mode == "client" => {
             let address = argument(Some(address), DEFAULT_ADDRESS)?;
@@ -44,7 +50,7 @@ fn run(args: &[OsString]) -> io::Result<bool> {
         [mode] if mode == "client" => return net::client(DEFAULT_ADDRESS, None),
         _ => {
             eprintln!(
-                "Usage: metis <log-path> | metis serve <log-path> [address] | metis client [address [command...]]"
+                "Usage: metis <log-path> | metis serve <log-path> [address] | metis client [address [command...]] | metis cluster <data-dir> <id> <id=client,peer>..."
             );
             return Ok(false);
         }

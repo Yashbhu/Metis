@@ -1,13 +1,13 @@
 # Metis
 
-Metis is a key-value database built from scratch in Rust. You can run the storage engine locally or serve it over TCP. A separate Raft core implements leader election and replication, with three-node tests driven by simulated message delivery. The TCP server runs one storage node today.
+Metis is a key-value database built from scratch in Rust. Run it locally, serve one node over TCP, or start a fixed-membership Raft cluster. The three-process integration test verifies that the cluster keeps acknowledged writes after the leader is killed.
 
 | Component | Status |
 | --- | --- |
 | Storage engine | Durable writes, WAL recovery and reclamation, ordered scans, automatic flush and compaction, and a memtable value arena |
 | TCP server and CLI | Multiple concurrent clients. The server executes one storage operation at a time. |
 | Raft core | Fixed membership, durable votes and log entries, majority commit, and follower catch-up |
-| Cluster mode | Planned. Peer transport, timers, and applying committed writes through the TCP server come next. |
+| Cluster mode | Separate TCP endpoints for peers and clients, automatic elections, replicated writes, and linearizable reads |
 
 ## Quick start
 
@@ -48,6 +48,30 @@ The default address is `127.0.0.1:7411`. Pass an address after the log path to c
 
 TCP requests use the same commands as the local shell, with one newline-terminated command per request and a 1 MiB limit including the newline. Each response has a status byte (0 for success, 1 for error), an unsigned 64-bit big-endian payload length, and that many payload bytes. An empty scan returns a zero-length success response. `quit` replies and closes that connection.
 
+## Run a three-node cluster
+
+Run one command per terminal. Use the same membership list for all three processes, with a separate data directory and node ID for each.
+
+```sh
+cargo run -- cluster ./node-1 1 1=127.0.0.1:7411,127.0.0.1:7511 2=127.0.0.1:7412,127.0.0.1:7512 3=127.0.0.1:7413,127.0.0.1:7513
+cargo run -- cluster ./node-2 2 1=127.0.0.1:7411,127.0.0.1:7511 2=127.0.0.1:7412,127.0.0.1:7512 3=127.0.0.1:7413,127.0.0.1:7513
+cargo run -- cluster ./node-3 3 1=127.0.0.1:7411,127.0.0.1:7511 2=127.0.0.1:7412,127.0.0.1:7512 3=127.0.0.1:7413,127.0.0.1:7513
+```
+
+Each member is written as `ID=CLIENT_ADDR,PEER_ADDR`. Use concrete IP addresses and distinct ports. Use a dedicated directory for each node. Both listeners use plaintext and belong on a trusted network.
+
+Use `status` to find the leader. Send reads and writes to its client address. A follower returns the leader's client address when it knows it.
+
+```sh
+cargo run -- client 127.0.0.1:7411 status
+cargo run -- client 127.0.0.1:7411 put fruit mango
+cargo run -- client 127.0.0.1:7411 get fruit
+```
+
+Replace `7411` in the last two commands with the elected leader's port. Stop that process, wait for a new leader, then run `get fruit` on its port. Restart a node with the same ID and data directory to rejoin.
+
+The leader acknowledges writes after a majority durably replicates them and the local store applies them. Each read commits a no-op before reading so an isolated leader cannot serve stale data. A timeout can leave the outcome unknown. `flush` and `compact` run on the replica you connect to.
+
 ## Storage
 
 The memtable stores values in one byte arena. It reclaims space from overwritten and deleted values once obsolete bytes reach 64 KiB and account for at least half the arena. Flush releases the arena after publishing the new WAL and sorted file.
@@ -75,14 +99,15 @@ The caller drives `campaign` and `heartbeat`, delivers `Message` values, and use
 ```sh
 cargo test --locked
 cargo test --locked raft::tests
+cargo test --locked --test cluster
 cargo bench --bench storage
 ```
 
-The full suite covers crash recovery and concurrent TCP clients. The Raft tests simulate message reordering, leader loss, and partitions, and verify restart from disk. The storage benchmark measures synced writes, point reads, and 128-key scans before and after compaction.
+The full suite covers crash recovery and concurrent TCP clients. The Raft unit tests simulate message reordering and partitions. The cluster integration test starts three real processes, kills the leader, reopens their state, and verifies that an isolated leader cannot acknowledge a write or answer a read. The storage benchmark measures synced writes, point reads, and 128-key scans before and after compaction.
 
 ## Roadmap
 
-1. Wire Raft into the TCP server and run three Metis processes that exchange peer messages, elect a leader, and apply committed writes.
-2. Verify failover across processes and add linearizable reads.
-3. Add Raft snapshots and log compaction so followers can catch up without replaying the entire log.
-4. Model-check the Raft state machine with Stateright, then explore sharding and rebalancing.
+1. Add Raft snapshots and log compaction so followers can catch up without replaying the entire log.
+2. Model-check the Rust Raft state machine with Stateright and expand the fault tests.
+3. Add request deduplication and improve the read path so it can check a quorum without appending a no-op for every read.
+4. Explore sharding and rebalancing.

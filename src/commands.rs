@@ -2,7 +2,7 @@ use std::io::{self, Write};
 
 use metis::Store;
 
-pub const HELP: &str = "Commands: put <key> <value>, get <key>, delete <key>, scan <start> <end>, flush, compact, quit";
+pub const HELP: &str = "Commands: put <key> <value>, get <key>, delete <key>, scan <start> <end>, flush, compact, status, quit";
 
 pub enum Command<'a> {
     Put(&'a [u8], &'a [u8]),
@@ -11,6 +11,7 @@ pub enum Command<'a> {
     Scan(&'a [u8], &'a [u8]),
     Flush,
     Compact,
+    Status,
     Quit,
 }
 
@@ -26,6 +27,7 @@ impl<'a> Command<'a> {
             (Some(b"scan"), Some(start), Some(end), None) => Self::Scan(start, end),
             (Some(b"flush"), None, None, None) => Self::Flush,
             (Some(b"compact"), None, None, None) => Self::Compact,
+            (Some(b"status"), None, None, None) => Self::Status,
             (Some(b"quit"), None, None, None) => Self::Quit,
             (None, _, _, _) => return Ok(None),
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, HELP)),
@@ -57,6 +59,7 @@ impl<'a> Command<'a> {
             }
             Self::Flush => store.flush()?,
             Self::Compact => store.compact()?,
+            Self::Status => return writeln!(output, "role=standalone"),
             Self::Quit => return Ok(()),
         }
         writeln!(output, "OK")
