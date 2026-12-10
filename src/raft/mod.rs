@@ -125,6 +125,7 @@ pub struct Node<S: Storage> {
     votes: BTreeSet<NodeId>,
     peers: BTreeMap<NodeId, Progress>,
     dirty: bool,
+    unchanged: usize,
     halted: bool,
 }
 
@@ -163,6 +164,7 @@ impl<S: Storage> Node<S> {
         };
         Ok(Self {
             storage,
+            unchanged: state.log.len(),
             state,
             role: Role::Follower,
             leader: None,
@@ -428,6 +430,7 @@ impl<S: Storage> Node<S> {
             {
                 return None;
             }
+            self.unchanged = self.unchanged.min(keep);
             self.state.log.truncate(keep);
             self.state.log.extend(entries.into_iter().skip(first));
             self.dirty = true;
@@ -551,11 +554,12 @@ impl<S: Storage> Node<S> {
 
     fn persist(&mut self) -> io::Result<()> {
         if self.dirty {
-            if let Err(error) = self.storage.save(&self.state) {
+            if let Err(error) = self.storage.update(&self.state, self.unchanged) {
                 // A failed sync may still have reached disk. Stop until recovery resolves it.
                 self.halted = true;
                 return Err(error);
             }
+            self.unchanged = self.state.log.len();
             self.dirty = false;
         }
         Ok(())

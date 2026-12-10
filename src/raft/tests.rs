@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::*;
@@ -11,12 +12,16 @@ struct Directory(PathBuf);
 
 impl Directory {
     fn create() -> Self {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("metis-raft-{}-{timestamp}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "metis-raft-{}-{timestamp}-{id}",
+            std::process::id()
+        ));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -335,4 +340,79 @@ fn lagging_follower_catches_up_across_multiple_append_batches() {
         nodes[2].as_ref().unwrap().committed().unwrap(),
         nodes[0].as_ref().unwrap().committed().unwrap()
     );
+}
+
+#[test]
+fn storage_updates_keep_the_durable_prefix_across_votes_and_log_repair() {
+    #[derive(Default)]
+    struct ObservedStorage {
+        inner: MemoryStorage,
+        updates: Vec<(usize, usize)>,
+    }
+
+    impl Storage for ObservedStorage {
+        fn load(&mut self) -> io::Result<Option<DurableState>> {
+            self.inner.load()
+        }
+
+        fn save(&mut self, state: &DurableState) -> io::Result<()> {
+            self.inner.save(state)
+        }
+
+        fn update(&mut self, state: &DurableState, unchanged: usize) -> io::Result<()> {
+            self.updates.push((unchanged, state.log.len()));
+            self.inner.save(state)
+        }
+    }
+
+    let mut node = Node::open(2, MEMBERS.to_vec(), ObservedStorage::default()).unwrap();
+    let first = Entry {
+        term: 1,
+        command: Some(put(b"stable", b"one")),
+    };
+    let orphan = Entry {
+        term: 1,
+        command: Some(put(b"orphan", b"two")),
+    };
+    node.receive(Message {
+        from: 1,
+        to: 2,
+        term: 1,
+        rpc: Rpc::Append {
+            previous: 0,
+            previous_term: 0,
+            entries: vec![first.clone(), orphan],
+            commit: 1,
+        },
+    })
+    .unwrap();
+    node.receive(Message {
+        from: 3,
+        to: 2,
+        term: 2,
+        rpc: Rpc::RequestVote {
+            last_index: 2,
+            last_term: 1,
+        },
+    })
+    .unwrap();
+    let replacement = Entry {
+        term: 2,
+        command: Some(put(b"stable", b"three")),
+    };
+    node.receive(Message {
+        from: 3,
+        to: 2,
+        term: 2,
+        rpc: Rpc::Append {
+            previous: 1,
+            previous_term: 1,
+            entries: vec![replacement.clone()],
+            commit: 2,
+        },
+    })
+    .unwrap();
+
+    assert_eq!(node.storage.updates, [(0, 2), (2, 2), (1, 2)]);
+    assert_eq!(node.committed().unwrap(), &[first, replacement]);
 }
