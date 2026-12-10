@@ -81,6 +81,11 @@ pub struct Step {
 pub trait Storage {
     fn load(&mut self) -> io::Result<Option<DurableState>>;
     fn save(&mut self, state: &DurableState) -> io::Result<()>;
+
+    /// Persist an update whose first `unchanged` log entries match the last durable state.
+    fn update(&mut self, state: &DurableState, _unchanged: usize) -> io::Result<()> {
+        self.save(state)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
